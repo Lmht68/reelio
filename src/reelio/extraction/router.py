@@ -5,10 +5,7 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Depends, Request, status
 
 from reelio.extraction import schemas as extraction_schemas
-from reelio.extraction.response_mapper import (
-    map_extraction_response,
-    map_transcript_extraction_response,
-)
+from reelio.extraction.response_mapper import map_extraction_response
 from reelio.extraction.service import ExtractionPipelineProtocol
 
 _EXTRACT_RESPONSE_EXAMPLE = {
@@ -212,13 +209,7 @@ _EXTRACT_RESPONSE_EXAMPLE = {
 }
 
 
-_TRANSCRIPT_EXTRACT_RESPONSE_EXAMPLE = {
-    key: value for key, value in _EXTRACT_RESPONSE_EXAMPLE.items() if key != "source"
-}
-
-
 router = APIRouter(prefix="/api", tags=["extraction"])
-internal_router = APIRouter(prefix="/api/internal", tags=["internal extraction"])
 
 
 def get_pipeline(request: Request) -> ExtractionPipelineProtocol:
@@ -393,73 +384,3 @@ async def extract(
     """
     result = await pipeline.run(payload.url, payload.market)
     return map_extraction_response(result)
-
-
-@internal_router.post(
-    "/extractions",
-    status_code=status.HTTP_200_OK,
-    response_model=extraction_schemas.TranscriptExtractResponse,
-    summary="Extract mentioned works from submitted Transcript text",
-    description=(
-        "Accept Transcript text supplied directly for internal testing and return the "
-        "normalized Transcript, the effective Spotify market, category-specific result "
-        "statistics, and grouped Movie, TV Series, Track, Music Release, and Book Work "
-        "results. This endpoint has no Source and skips Source inspection and Transcript "
-        "acquisition. The optional market must use uppercase ISO 3166-1 alpha-2 syntax; "
-        "an omitted market uses configured US."
-    ),
-    response_description=(
-        "Effective market, normalized Transcript, category-specific result statistics, "
-        "and grouped Movie, TV Series, Track, Music Release, and Book Work results."
-    ),
-    responses={
-        200: {
-            "description": (
-                "Result statistics and grouped Movie, TV Series, Track, Music Release, "
-                "and Book Work results."
-            ),
-            "content": {
-                "application/json": {
-                    "example": _TRANSCRIPT_EXTRACT_RESPONSE_EXAMPLE,
-                }
-            },
-        },
-        413: {
-            "model": extraction_schemas.ErrorResponse,
-            "description": "Interpretation Material exceeds its configured limit.",
-        },
-        500: {
-            "model": extraction_schemas.ErrorResponse,
-            "description": "Unexpected internal failure.",
-        },
-        502: {
-            "model": extraction_schemas.ErrorResponse,
-            "description": (
-                "LLM, TMDB, Spotify, or Open Library provider failure. Any TMDB, "
-                "Spotify, or Open Library provider failure fails the complete request."
-            ),
-        },
-        504: {
-            "model": extraction_schemas.ErrorResponse,
-            "description": "External provider timeout.",
-        },
-    },
-)
-async def extract_transcript(
-    payload: extraction_schemas.TranscriptExtractRequest,
-    pipeline: Annotated[ExtractionPipelineProtocol, Depends(get_pipeline)],
-) -> extraction_schemas.TranscriptExtractResponse:
-    """Extract structured mentions from submitted Transcript text.
-
-    Args:
-        payload: Validated Transcript and optional market for internal extraction.
-        pipeline: Extraction pipeline supplied by FastAPI dependency injection.
-
-    Returns:
-        TranscriptExtractResponse: Effective market, Transcript, and grouped results.
-
-    Raises:
-        ExtractionError: If the pipeline raises an extraction domain error.
-    """
-    result = await pipeline.run_transcript(payload.transcript, payload.market)
-    return map_transcript_extraction_response(result)

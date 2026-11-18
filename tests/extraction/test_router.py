@@ -8,7 +8,6 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from reelio.cache import DisabledCache
 from reelio.extraction.exceptions import (
     CatalogProviderError,
     DurationLimitExceededError,
@@ -31,14 +30,11 @@ from reelio.extraction.exceptions import (
 )
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.router import get_pipeline
-from reelio.extraction.schemas import ExtractResponse, TranscriptExtractResponse
+from reelio.extraction.schemas import ExtractResponse
 from reelio.extraction.service import ExtractionPipeline, ExtractionPipelineProtocol
 from reelio.extraction.services.interpretation.config import (
     InterpretationConfig,
     LLMProvider,
-)
-from reelio.extraction.services.interpretation.service import (
-    MentionInterpretationService,
 )
 from reelio.extraction.services.interpretation.types import LLMMessage
 from reelio.extraction.types import (
@@ -383,79 +379,6 @@ def _pipeline(
 
 def _install_pipeline(application: FastAPI, pipeline: ExtractionPipelineProtocol) -> None:
     application.dependency_overrides[get_pipeline] = lambda: pipeline
-
-
-async def test_extract_transcript_interprets_normalized_text_without_source(
-    client: AsyncClient,
-) -> None:
-    """Interpret submitted text, enrich its Mention, and omit a fabricated Source."""
-    submitted_text = "Dune: Part One (2021) was excellent."
-    source_transcript_provider = _RecordingSourceTranscriptProvider()
-    llm_provider = _RecordingLLMProvider(
-        json.dumps(
-            {
-                "movies": [{"title": "Dune: Part One", "year": 2021}],
-                "tv_series": [],
-                "tracks": [],
-                "music_releases": [],
-                "books": [],
-            }
-        )
-    )
-    pipeline = ExtractionPipeline(
-        source_transcript_provider,
-        MentionInterpretationService(
-            llm_provider,
-            _interpretation_settings(),
-            DisabledCache(),
-        ),
-        _FakeResultAggregator(),
-    )
-    _install_pipeline(app, pipeline)
-
-    response = await client.post(
-        "/api/internal/extractions",
-        json={"transcript": f"  {submitted_text}\t", "market": "JP"},
-    )
-
-    assert response.status_code == 200
-    raw_response = response.json()
-    payload = TranscriptExtractResponse.model_validate(raw_response)
-    assert raw_response["transcript"] == {
-        "text": submitted_text,
-        "language": "und",
-        "method": "text_submission",
-    }
-    assert raw_response["market"] == "JP"
-    assert "source" not in raw_response
-    assert set(raw_response["results"]) == {
-        "movies",
-        "tv_series",
-        "tracks",
-        "music_releases",
-        "books",
-    }
-    assert payload.statistics.movies.n_mentions == 1
-    assert payload.statistics.movies.n_resolved == 0
-    assert payload.statistics.movies.n_unresolved == 1
-    assert len(payload.results.movies) == 1
-    movie_result = payload.results.movies[0]
-    assert movie_result.status is ResultStatus.UNRESOLVED
-    assert movie_result.movie_mention.title == "Dune: Part One"
-    assert movie_result.movie_mention.year == 2021
-    assert movie_result.movie is None
-    assert payload.results.tv_series == []
-    assert payload.results.tracks == []
-    assert payload.results.music_releases == []
-    assert payload.results.books == []
-    assert source_transcript_provider.calls == []
-    assert len(llm_provider.calls) == 1
-    assert json.loads(llm_provider.calls[0][1].content) == {
-        "source_title": "",
-        "source_description": "",
-        "transcript_language": "und",
-        "transcript": submitted_text,
-    }
 
 
 async def test_extract_returns_resolved_and_unresolved_screen_work_and_music_results(
@@ -1126,68 +1049,6 @@ async def test_malformed_requests_keep_fastapi_422_contract(
     assert "detail" in response.json()
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [{}, {"transcript": 123}, {"transcript": ""}, {"transcript": " \t\n"}],
-)
-async def test_malformed_transcript_requests_skip_the_pipeline(
-    client: AsyncClient,
-    payload: dict[str, object],
-) -> None:
-    """Reject invalid submitted Transcript payloads before pipeline invocation."""
-    pipeline = _MarketPipeline()
-    _install_pipeline(app, pipeline)
-
-    response = await client.post("/api/internal/extractions", json=payload)
-
-    assert response.status_code == 422
-    assert "detail" in response.json()
-    assert pipeline.transcript_calls == []
-
-
-async def test_oversized_submitted_transcript_returns_existing_413_contract(
-    client: AsyncClient,
-) -> None:
-    """Keep Interpretation Material size enforcement in the interpretation service."""
-    source_transcript_provider = _RecordingSourceTranscriptProvider()
-    llm_provider = _RecordingLLMProvider(
-        json.dumps(
-            {
-                "movies": [],
-                "tv_series": [],
-                "tracks": [],
-                "music_releases": [],
-                "books": [],
-            }
-        )
-    )
-    pipeline = ExtractionPipeline(
-        source_transcript_provider,
-        MentionInterpretationService(
-            llm_provider,
-            _interpretation_settings(max_transcript_chars=5),
-            DisabledCache(),
-        ),
-        _FakeResultAggregator(),
-    )
-    _install_pipeline(app, pipeline)
-
-    response = await client.post(
-        "/api/internal/extractions",
-        json={"transcript": "123456"},
-    )
-
-    assert response.status_code == 413
-    assert response.json() == {
-        "error": {
-            "code": "interpretation_input_too_large",
-            "message": "Interpretation Material exceeds the configured limit.",
-        }
-    }
-    assert source_transcript_provider.calls == []
-    assert llm_provider.calls == []
-
-
 async def test_unhandled_failures_do_not_leak_internals() -> None:
     """Return a generic 500 response when the pipeline raises unexpectedly."""
     _install_pipeline(
@@ -1797,10 +1658,9 @@ async def test_extract_is_documented_in_openapi(client: AsyncClient) -> None:
     )
     internal_operation = document["paths"]["/api/internal/extractions"]["post"]
     internal_responses = internal_operation["responses"]
-    assert set(internal_responses) == {"200", "413", "422", "500", "502", "504"}
-    for status_code in ("413", "500", "502", "504"):
-        schema = internal_responses[status_code]["content"]["application/json"]["schema"]
-        assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
+    assert set(internal_responses) == {"202", "422", "503"}
+    unavailable_schema = internal_responses["503"]["content"]["application/json"]["schema"]
+    assert unavailable_schema == {"$ref": "#/components/schemas/ErrorResponse"}
     internal_request_schema = internal_operation["requestBody"]["content"]["application/json"][
         "schema"
     ]
@@ -1810,17 +1670,8 @@ async def test_extract_is_documented_in_openapi(client: AsyncClient) -> None:
     transcript_market = transcript_extract_request["properties"]["market"]
     assert transcript_market["examples"] == ["US", "JP"]
     assert transcript_market["anyOf"][0]["pattern"] == "^[A-Z]{2}$"
-    internal_response_schema = internal_responses["200"]["content"]["application/json"]["schema"]
-    assert internal_response_schema == {"$ref": "#/components/schemas/TranscriptExtractResponse"}
-    transcript_extract_response = schemas["TranscriptExtractResponse"]
-    assert transcript_extract_response["required"] == [
-        "market",
-        "transcript",
-        "statistics",
-        "results",
-    ]
-    assert "source" not in transcript_extract_response["properties"]
-    assert "source" not in internal_responses["200"]["content"]["application/json"]["example"]
+    internal_response_schema = internal_responses["202"]["content"]["application/json"]["schema"]
+    assert internal_response_schema == {"$ref": "#/components/schemas/AcceptedExtractionJob"}
 
 
 class _MarketPipeline:

@@ -1,4 +1,4 @@
-"""Deterministic in-memory adapter for Source Extraction job storage."""
+"""Durable storage adapters for Extraction Jobs."""
 
 import asyncio
 from collections.abc import Callable
@@ -33,20 +33,24 @@ from reelio.extraction.exceptions import INTERNAL_ERROR_CODE, INTERNAL_ERROR_MES
 from reelio.extraction.job_config import ExtractionJobConfig
 from reelio.extraction.jobs import (
     EXTRACTION_RESPONSE_VERSION,
-    AdmittedSourceJob,
+    TRANSCRIPT_EXTRACTION_RESPONSE_VERSION,
+    AdmittedExtractionJob,
+    ExtractionJob,
     ExtractionJobCapacityExceededError,
     ExtractionJobStateError,
     ExtractionJobStatus,
     ExtractionJobStoreUnavailableError,
-    FailedSourceJob,
+    FailedExtractionJob,
     QueuedSourceJob,
+    QueuedTranscriptJob,
+    RunningExtractionJob,
     RunningSourceJob,
-    SourceExtractionJob,
-    SucceededSourceJob,
+    RunningTranscriptJob,
+    SucceededExtractionJob,
     decode_stored_extraction_response,
 )
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.schemas import ExtractResponse
+from reelio.extraction.schemas import ExtractResponse, TranscriptExtractResponse
 
 _DEFAULT_LEASE_LIFETIME = timedelta(seconds=60)
 _TERMINAL_RETENTION = timedelta(days=7)
@@ -54,7 +58,7 @@ _EXPIRATION_CLEANUP_BATCH_SIZE = 100
 
 
 class InMemoryExtractionJobStore:
-    """Store Source Extraction jobs deterministically for tests and local composition."""
+    """Store Extraction Jobs deterministically for tests and local composition."""
 
     def __init__(
         self,
@@ -69,10 +73,10 @@ class InMemoryExtractionJobStore:
 
         Args:
             clock: UTC clock used for every committed lifecycle timestamp.
-            uuid_factory: UUID4 factory used when admitting Source jobs.
-            lease_token_factory: UUID4 factory used when claiming Source jobs.
-            active_job_cap: Maximum queued and running Source jobs admitted at once.
-            lease_lifetime: Positive duration granted to every claimed Source job.
+            uuid_factory: UUID4 factory used when admitting jobs.
+            lease_token_factory: UUID4 factory used when claiming jobs.
+            active_job_cap: Maximum queued and running jobs admitted at once.
+            lease_lifetime: Positive duration granted to every claimed job.
 
         Raises:
             ValueError: If active_job_cap or lease_lifetime is not positive.
@@ -87,7 +91,7 @@ class InMemoryExtractionJobStore:
         self._lease_token_factory = lease_token_factory
         self._active_job_cap = active_job_cap
         self._lease_lifetime = lease_lifetime
-        self._jobs: dict[UUID, SourceExtractionJob] = {}
+        self._jobs: dict[UUID, ExtractionJob] = {}
         self._owners: dict[UUID, bytes] = {}
         self._admissions: dict[tuple[bytes, UUID], UUID] = {}
         self._admission_keys: dict[UUID, tuple[bytes, UUID]] = {}
@@ -99,45 +103,89 @@ class InMemoryExtractionJobStore:
         market: SpotifyMarket | None,
         owner_digest: bytes,
         idempotency_key: UUID,
-    ) -> AdmittedSourceJob:
-        """Commit or replay one owner-scoped Source job admission."""
-        async with self._lock:
-            now = self._clock()
-            self._cleanup_expired(now)
-            admission_key = (owner_digest, idempotency_key)
-            admitted_job_id = self._admissions.get(admission_key)
-            if admitted_job_id is not None:
-                return AdmittedSourceJob(job_id=admitted_job_id)
-
-            active_job_count = sum(
-                isinstance(job, QueuedSourceJob | RunningSourceJob) for job in self._jobs.values()
-            )
-            if active_job_count >= self._active_job_cap:
-                raise ExtractionJobCapacityExceededError(
-                    "Source Extraction job capacity is temporarily full"
-                )
-
-            job = QueuedSourceJob(
-                job_id=self._uuid_factory(),
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one owner-scoped Source Job admission."""
+        return await self._admit(
+            owner_digest,
+            idempotency_key,
+            lambda job_id, now: QueuedSourceJob(
+                job_id=job_id,
                 source_url=source_url,
                 market=market,
                 submitted_at=now,
                 updated_at=now,
                 attempt_count=0,
                 eligible_at=now,
+            ),
+        )
+
+    async def admit_transcript(
+        self,
+        transcript: str,
+        market: SpotifyMarket | None,
+        owner_digest: bytes,
+        idempotency_key: UUID,
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one owner-scoped Transcript Submission Job admission."""
+        return await self._admit(
+            owner_digest,
+            idempotency_key,
+            lambda job_id, now: QueuedTranscriptJob(
+                job_id=job_id,
+                transcript=transcript,
+                market=market,
+                submitted_at=now,
+                updated_at=now,
+                attempt_count=0,
+                eligible_at=now,
+            ),
+        )
+
+    async def _admit(
+        self,
+        owner_digest: bytes,
+        idempotency_key: UUID,
+        create_job: Callable[[UUID, datetime], QueuedSourceJob | QueuedTranscriptJob],
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one input-specific owner-scoped job admission."""
+        async with self._lock:
+            now = self._clock()
+            self._cleanup_expired(now)
+            admission_key = (owner_digest, idempotency_key)
+            admitted_job_id = self._admissions.get(admission_key)
+            if admitted_job_id is not None:
+                return AdmittedExtractionJob(job_id=admitted_job_id)
+
+            active_job_count = sum(
+                isinstance(
+                    job,
+                    (
+                        QueuedSourceJob,
+                        QueuedTranscriptJob,
+                        RunningSourceJob,
+                        RunningTranscriptJob,
+                    ),
+                )
+                for job in self._jobs.values()
             )
+            if active_job_count >= self._active_job_cap:
+                raise ExtractionJobCapacityExceededError(
+                    "Extraction Job capacity is temporarily full"
+                )
+
+            job = create_job(self._uuid_factory(), now)
             self._jobs[job.job_id] = job
             self._owners[job.job_id] = owner_digest
             self._admissions[admission_key] = job.job_id
             self._admission_keys[job.job_id] = admission_key
-            return AdmittedSourceJob(job_id=job.job_id)
+            return AdmittedExtractionJob(job_id=job.job_id)
 
     async def get_for_owner(
         self,
         job_id: UUID,
         owner_digest: bytes,
-    ) -> SourceExtractionJob | None:
-        """Return one immutable Source Extraction job snapshot for its owner."""
+    ) -> ExtractionJob | None:
+        """Return one immutable Extraction Job snapshot for its owner."""
         async with self._lock:
             if self._owners.get(job_id) != owner_digest:
                 return None
@@ -145,20 +193,23 @@ class InMemoryExtractionJobStore:
             if job is None:
                 return None
             if (
-                isinstance(job, SucceededSourceJob | FailedSourceJob)
+                isinstance(job, SucceededExtractionJob | FailedExtractionJob)
                 and job.expires_at <= self._clock()
             ):
                 return None
             return _copy_job(job)
 
-    async def claim_next_source(self) -> RunningSourceJob | None:
-        """Atomically claim the oldest queued or expired Source Extraction job."""
+    async def claim_next(self) -> RunningExtractionJob | None:
+        """Atomically claim the oldest queued or expired Extraction Job."""
         async with self._lock:
             now = self._clock()
             self._cleanup_expired(now)
             for job_id, job in self._jobs.items():
-                if (isinstance(job, QueuedSourceJob) and job.attempt_count == 3) or (
-                    isinstance(job, RunningSourceJob)
+                if (
+                    isinstance(job, QueuedSourceJob | QueuedTranscriptJob)
+                    and job.attempt_count == 3
+                ) or (
+                    isinstance(job, RunningSourceJob | RunningTranscriptJob)
                     and job.attempt_count == 3
                     and job.lease_expires_at <= now
                 ):
@@ -168,12 +219,12 @@ class InMemoryExtractionJobStore:
                 job
                 for job in self._jobs.values()
                 if (
-                    isinstance(job, QueuedSourceJob)
+                    isinstance(job, QueuedSourceJob | QueuedTranscriptJob)
                     and job.eligible_at <= now
                     and job.attempt_count < 3
                 )
                 or (
-                    isinstance(job, RunningSourceJob)
+                    isinstance(job, RunningSourceJob | RunningTranscriptJob)
                     and job.lease_expires_at <= now
                     and job.attempt_count < 3
                 )
@@ -186,11 +237,8 @@ class InMemoryExtractionJobStore:
             if claimable_job is None:
                 return None
 
-            running_job = RunningSourceJob(
-                job_id=claimable_job.job_id,
-                source_url=claimable_job.source_url,
-                market=claimable_job.market,
-                submitted_at=claimable_job.submitted_at,
+            running_job = _running_from_active_job(
+                claimable_job,
                 updated_at=now,
                 attempt_count=claimable_job.attempt_count + 1,
                 started_at=now,
@@ -200,19 +248,16 @@ class InMemoryExtractionJobStore:
             self._jobs[running_job.job_id] = running_job
             return running_job
 
-    async def renew_source_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
-        """Renew one currently owned running Source Extraction attempt."""
+    async def renew_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
+        """Renew one currently owned running Extraction Job attempt."""
         async with self._lock:
             now = self._clock()
             running_job = self._owned_running_job(job_id, lease_token, now)
             if running_job is None:
                 return False
 
-            self._jobs[job_id] = RunningSourceJob(
-                job_id=running_job.job_id,
-                source_url=running_job.source_url,
-                market=running_job.market,
-                submitted_at=running_job.submitted_at,
+            self._jobs[job_id] = _running_from_active_job(
+                running_job,
                 updated_at=now,
                 attempt_count=running_job.attempt_count,
                 started_at=running_job.started_at,
@@ -225,18 +270,18 @@ class InMemoryExtractionJobStore:
         self,
         job_id: UUID,
         lease_token: UUID,
-        result: ExtractResponse,
-    ) -> SucceededSourceJob:
-        """Commit a mapped response for one currently owned Source job attempt."""
+        result: ExtractResponse | TranscriptExtractResponse,
+    ) -> SucceededExtractionJob:
+        """Commit a mapped response for one currently owned Extraction Job attempt."""
         async with self._lock:
             finished_at = self._clock()
             job = self._owned_running_job(job_id, lease_token, finished_at)
             if job is None:
                 raise ExtractionJobStateError(
-                    "Source Extraction job attempt must be owned before it can succeed"
+                    "Extraction Job attempt must be owned before it can succeed"
                 )
 
-            succeeded_job = SucceededSourceJob(
+            succeeded_job = SucceededExtractionJob(
                 job_id=job.job_id,
                 submitted_at=job.submitted_at,
                 updated_at=finished_at,
@@ -244,7 +289,7 @@ class InMemoryExtractionJobStore:
                 started_at=job.started_at,
                 finished_at=finished_at,
                 expires_at=finished_at + _TERMINAL_RETENTION,
-                result_version=EXTRACTION_RESPONSE_VERSION,
+                result_version=_result_version_for_running_job(job, result),
                 result=result.model_copy(deep=True),
             )
             self._jobs[job_id] = succeeded_job
@@ -256,17 +301,17 @@ class InMemoryExtractionJobStore:
         lease_token: UUID,
         error_code: str,
         error_message: str,
-    ) -> FailedSourceJob:
-        """Commit one failure for a currently owned Source job attempt."""
+    ) -> FailedExtractionJob:
+        """Commit one failure for a currently owned Extraction Job attempt."""
         async with self._lock:
             finished_at = self._clock()
             job = self._owned_running_job(job_id, lease_token, finished_at)
             if job is None:
                 raise ExtractionJobStateError(
-                    "Source Extraction job attempt must be owned before it can fail"
+                    "Extraction Job attempt must be owned before it can fail"
                 )
 
-            failed_job = FailedSourceJob(
+            failed_job = FailedExtractionJob(
                 job_id=job.job_id,
                 submitted_at=job.submitted_at,
                 updated_at=finished_at,
@@ -280,13 +325,13 @@ class InMemoryExtractionJobStore:
             self._jobs[job_id] = failed_job
             return failed_job
 
-    async def retry_source_attempt(
+    async def retry_attempt(
         self,
         job_id: UUID,
         lease_token: UUID,
         retry_delay: timedelta,
     ) -> bool:
-        """Reschedule one currently owned Source attempt after a positive delay.
+        """Reschedule one currently owned Extraction Job attempt after a delay.
 
         Raises:
             ValueError: If retry_delay is not positive.
@@ -300,32 +345,24 @@ class InMemoryExtractionJobStore:
             if job is None:
                 return False
 
-            self._jobs[job_id] = QueuedSourceJob(
-                job_id=job.job_id,
-                source_url=job.source_url,
-                market=job.market,
-                submitted_at=job.submitted_at,
+            self._jobs[job_id] = _queued_from_running_job(
+                job,
                 updated_at=now,
-                attempt_count=job.attempt_count,
                 eligible_at=now + retry_delay,
             )
             return True
 
-    async def requeue_source_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
-        """Return one currently owned Source job attempt to the immediate queue."""
+    async def requeue_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
+        """Return one currently owned Extraction Job attempt to the immediate queue."""
         async with self._lock:
             now = self._clock()
             job = self._owned_running_job(job_id, lease_token, now)
             if job is None:
                 return False
 
-            self._jobs[job_id] = QueuedSourceJob(
-                job_id=job.job_id,
-                source_url=job.source_url,
-                market=job.market,
-                submitted_at=job.submitted_at,
+            self._jobs[job_id] = _queued_from_running_job(
+                job,
                 updated_at=now,
-                attempt_count=job.attempt_count,
                 eligible_at=now,
             )
             return True
@@ -338,7 +375,7 @@ class InMemoryExtractionJobStore:
                 (
                     job
                     for job in self._jobs.values()
-                    if isinstance(job, SucceededSourceJob | FailedSourceJob)
+                    if isinstance(job, SucceededExtractionJob | FailedExtractionJob)
                     and job.expires_at <= now
                 ),
                 key=lambda job: (job.expires_at, job.job_id.int),
@@ -347,7 +384,7 @@ class InMemoryExtractionJobStore:
         for job_id in expired_job_ids:
             job = self._jobs.get(job_id)
             if not (
-                isinstance(job, SucceededSourceJob | FailedSourceJob)
+                isinstance(job, SucceededExtractionJob | FailedExtractionJob)
                 and job.expires_at <= now
             ):
                 continue
@@ -362,11 +399,11 @@ class InMemoryExtractionJobStore:
         job_id: UUID,
         lease_token: UUID,
         now: datetime,
-    ) -> RunningSourceJob | None:
+    ) -> RunningExtractionJob | None:
         """Return a running job only while its supplied attempt owns a live lease."""
         job = self._jobs.get(job_id)
         if (
-            not isinstance(job, RunningSourceJob)
+            not isinstance(job, RunningSourceJob | RunningTranscriptJob)
             or job.lease_token != lease_token
             or job.lease_expires_at <= now
         ):
@@ -377,17 +414,101 @@ class InMemoryExtractionJobStore:
         """Release resources owned by the in-memory store."""
 
 
+def _running_from_active_job(
+    job: QueuedSourceJob | QueuedTranscriptJob | RunningSourceJob | RunningTranscriptJob,
+    *,
+    updated_at: datetime,
+    attempt_count: int,
+    started_at: datetime,
+    lease_token: UUID,
+    lease_expires_at: datetime,
+) -> RunningExtractionJob:
+    """Create a running snapshot with the active input variant preserved."""
+    if isinstance(job, QueuedSourceJob | RunningSourceJob):
+        return RunningSourceJob(
+            job_id=job.job_id,
+            source_url=job.source_url,
+            market=job.market,
+            submitted_at=job.submitted_at,
+            updated_at=updated_at,
+            attempt_count=attempt_count,
+            started_at=started_at,
+            lease_token=lease_token,
+            lease_expires_at=lease_expires_at,
+        )
+    if isinstance(job, QueuedTranscriptJob | RunningTranscriptJob):
+        return RunningTranscriptJob(
+            job_id=job.job_id,
+            transcript=job.transcript,
+            market=job.market,
+            submitted_at=job.submitted_at,
+            updated_at=updated_at,
+            attempt_count=attempt_count,
+            started_at=started_at,
+            lease_token=lease_token,
+            lease_expires_at=lease_expires_at,
+        )
+    raise ExtractionJobStateError("Extraction Job has an unsupported active input")
+
+
+def _queued_from_running_job(
+    job: RunningExtractionJob,
+    *,
+    updated_at: datetime,
+    eligible_at: datetime,
+) -> QueuedSourceJob | QueuedTranscriptJob:
+    """Create a queued snapshot with the running input variant preserved."""
+    if isinstance(job, RunningSourceJob):
+        return QueuedSourceJob(
+            job_id=job.job_id,
+            source_url=job.source_url,
+            market=job.market,
+            submitted_at=job.submitted_at,
+            updated_at=updated_at,
+            attempt_count=job.attempt_count,
+            eligible_at=eligible_at,
+        )
+    if isinstance(job, RunningTranscriptJob):
+        return QueuedTranscriptJob(
+            job_id=job.job_id,
+            transcript=job.transcript,
+            market=job.market,
+            submitted_at=job.submitted_at,
+            updated_at=updated_at,
+            attempt_count=job.attempt_count,
+            eligible_at=eligible_at,
+        )
+    raise ExtractionJobStateError("Extraction Job has an unsupported running input")
+
+
+def _result_version_for_running_job(
+    job: RunningExtractionJob,
+    result: ExtractResponse | TranscriptExtractResponse,
+) -> str:
+    """Return the result version only when it matches the claimed input variant."""
+    if isinstance(job, RunningSourceJob) and isinstance(result, ExtractResponse):
+        return EXTRACTION_RESPONSE_VERSION
+    if isinstance(job, RunningTranscriptJob) and isinstance(
+        result,
+        TranscriptExtractResponse,
+    ):
+        return TRANSCRIPT_EXTRACTION_RESPONSE_VERSION
+    raise ExtractionJobStateError("Extraction Job response does not match its active input")
+
+
 def _terminalize_exhausted_attempt(
-    job: QueuedSourceJob | RunningSourceJob,
+    job: QueuedSourceJob | QueuedTranscriptJob | RunningSourceJob | RunningTranscriptJob,
     finished_at: datetime,
-) -> FailedSourceJob:
+) -> FailedExtractionJob:
     """Return the generic terminal failure for a job that exhausted its attempts."""
-    return FailedSourceJob(
+    return FailedExtractionJob(
         job_id=job.job_id,
         submitted_at=job.submitted_at,
         updated_at=finished_at,
         attempt_count=job.attempt_count,
-        started_at=job.started_at if isinstance(job, RunningSourceJob) else None,
+        started_at=(
+            job.started_at if isinstance(job, RunningSourceJob | RunningTranscriptJob) else None
+        ),
         finished_at=finished_at,
         expires_at=finished_at + _TERMINAL_RETENTION,
         error_code=INTERNAL_ERROR_CODE,
@@ -395,16 +516,16 @@ def _terminalize_exhausted_attempt(
     )
 
 
-def _copy_job(job: SourceExtractionJob) -> SourceExtractionJob:
+def _copy_job(job: ExtractionJob) -> ExtractionJob:
     """Return a caller-isolated immutable snapshot."""
-    if isinstance(job, SucceededSourceJob):
+    if isinstance(job, SucceededExtractionJob):
         return _copy_succeeded_job(job)
     return job
 
 
-def _copy_succeeded_job(job: SucceededSourceJob) -> SucceededSourceJob:
+def _copy_succeeded_job(job: SucceededExtractionJob) -> SucceededExtractionJob:
     """Decode a caller-isolated successful result through its stored contract."""
-    return SucceededSourceJob(
+    return SucceededExtractionJob(
         job_id=job.job_id,
         submitted_at=job.submitted_at,
         updated_at=job.updated_at,
@@ -447,7 +568,7 @@ _EXTRACTION_JOB_TABLE = Table(
 
 
 class PostgresExtractionJobStore:
-    """Persist Source Extraction jobs through an owned async SQLAlchemy engine."""
+    """Persist Extraction Jobs through an owned async SQLAlchemy engine."""
 
     def __init__(
         self,
@@ -459,9 +580,9 @@ class PostgresExtractionJobStore:
         """Initialize the store with an exclusively owned database engine.
 
         Args:
-            engine: Async engine used only for Source Extraction job storage.
-            active_job_cap: Maximum queued and running Source jobs admitted at once.
-            lease_lifetime: Positive duration granted to every claimed Source job.
+            engine: Async engine used only for Extraction Job storage.
+            active_job_cap: Maximum queued and running jobs admitted at once.
+            lease_lifetime: Positive duration granted to every claimed job.
 
         Raises:
             ValueError: If active_job_cap or lease_lifetime is not positive.
@@ -481,8 +602,45 @@ class PostgresExtractionJobStore:
         market: SpotifyMarket | None,
         owner_digest: bytes,
         idempotency_key: UUID,
-    ) -> AdmittedSourceJob:
-        """Commit or replay one owner-scoped Source job admission."""
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one owner-scoped Source Job admission."""
+        return await self._admit(
+            source_url=source_url,
+            transcript=None,
+            market=market,
+            owner_digest=owner_digest,
+            idempotency_key=idempotency_key,
+        )
+
+    async def admit_transcript(
+        self,
+        transcript: str,
+        market: SpotifyMarket | None,
+        owner_digest: bytes,
+        idempotency_key: UUID,
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one owner-scoped Transcript Submission Job admission."""
+        return await self._admit(
+            source_url=None,
+            transcript=transcript,
+            market=market,
+            owner_digest=owner_digest,
+            idempotency_key=idempotency_key,
+        )
+
+    async def _admit(
+        self,
+        *,
+        source_url: str | None,
+        transcript: str | None,
+        market: SpotifyMarket | None,
+        owner_digest: bytes,
+        idempotency_key: UUID,
+    ) -> AdmittedExtractionJob:
+        """Commit or replay one owner-scoped input-specific job admission."""
+        if (source_url is None) == (transcript is None):
+            raise ValueError("exactly one active job input is required")
+
         try:
             async with self._engine.begin() as connection:
                 await connection.execute(
@@ -501,7 +659,7 @@ class PostgresExtractionJobStore:
                 )
                 replay_row = replay.mappings().one_or_none()
                 if replay_row is not None:
-                    return _to_admitted_source_job(replay_row)
+                    return _to_admitted_extraction_job(replay_row)
 
                 active_job_count = (
                     await connection.execute(
@@ -519,7 +677,7 @@ class PostgresExtractionJobStore:
                 ).scalar_one()
                 if active_job_count >= self._active_job_cap:
                     raise ExtractionJobCapacityExceededError(
-                        "Source Extraction job capacity is temporarily full"
+                        "Extraction Job capacity is temporarily full"
                     )
 
                 inserted = await connection.execute(
@@ -527,6 +685,7 @@ class PostgresExtractionJobStore:
                     .values(
                         job_id=uuid4(),
                         source_url=source_url,
+                        transcript=transcript,
                         market=market,
                         owner_digest=owner_digest,
                         idempotency_key=idempotency_key,
@@ -555,16 +714,16 @@ class PostgresExtractionJobStore:
                     row = replay.mappings().one()
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
-        return _to_admitted_source_job(row)
+        return _to_admitted_extraction_job(row)
 
     async def get_for_owner(
         self,
         job_id: UUID,
         owner_digest: bytes,
-    ) -> SourceExtractionJob | None:
-        """Return one current Source Extraction job snapshot for its owner."""
+    ) -> ExtractionJob | None:
+        """Return one current Extraction Job snapshot for its owner."""
         try:
             async with self._engine.connect() as connection:
                 now = await self._current_time(connection)
@@ -581,12 +740,12 @@ class PostgresExtractionJobStore:
                 row = result.mappings().one_or_none()
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
-        return _to_source_extraction_job(row) if row is not None else None
+        return _to_extraction_job(row) if row is not None else None
 
-    async def claim_next_source(self) -> RunningSourceJob | None:
-        """Atomically claim the oldest queued or expired Source Extraction job.
+    async def claim_next(self) -> RunningExtractionJob | None:
+        """Atomically claim the oldest queued or expired Extraction Job.
 
         Returns:
             The committed running snapshot, or None when no job is eligible to run.
@@ -682,19 +841,17 @@ class PostgresExtractionJobStore:
                 row = result.mappings().one_or_none()
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
         if row is None:
             return None
-        job = _to_source_extraction_job(row)
-        if not isinstance(job, RunningSourceJob):
-            raise ExtractionJobStateError(
-                "Source Extraction job claim did not return a running job"
-            )
+        job = _to_extraction_job(row)
+        if not isinstance(job, RunningSourceJob | RunningTranscriptJob):
+            raise ExtractionJobStateError("Extraction Job claim did not return a running job")
         return job
 
-    async def renew_source_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
-        """Renew one currently owned running Source Extraction attempt."""
+    async def renew_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
+        """Renew one currently owned running Extraction Job attempt."""
         try:
             async with self._engine.begin() as connection:
                 now = await self._current_time(connection)
@@ -710,22 +867,36 @@ class PostgresExtractionJobStore:
                 return renewed.scalar_one_or_none() is not None
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
 
     async def complete_success(
         self,
         job_id: UUID,
         lease_token: UUID,
-        result: ExtractResponse,
-    ) -> SucceededSourceJob:
-        """Commit one mapped response only for a currently owned Source attempt."""
+        result: ExtractResponse | TranscriptExtractResponse,
+    ) -> SucceededExtractionJob:
+        """Commit one mapped response for a currently owned Extraction Job attempt."""
+        if isinstance(result, ExtractResponse):
+            result_version = EXTRACTION_RESPONSE_VERSION
+            active_input_predicate = _EXTRACTION_JOB_TABLE.c.source_url.is_not(None)
+        else:
+            result_version = TRANSCRIPT_EXTRACTION_RESPONSE_VERSION
+            active_input_predicate = _EXTRACTION_JOB_TABLE.c.transcript.is_not(None)
+
         try:
             async with self._engine.begin() as connection:
                 finished_at = await self._current_time(connection)
                 update_result = await connection.execute(
                     update(_EXTRACTION_JOB_TABLE)
-                    .where(self._owned_attempt_predicate(job_id, lease_token, finished_at))
+                    .where(
+                        self._owned_attempt_predicate(
+                            job_id,
+                            lease_token,
+                            finished_at,
+                        ),
+                        active_input_predicate,
+                    )
                     .values(
                         status=ExtractionJobStatus.SUCCEEDED.value,
                         source_url=None,
@@ -734,7 +905,7 @@ class PostgresExtractionJobStore:
                         updated_at=finished_at,
                         finished_at=finished_at,
                         expires_at=finished_at + _TERMINAL_RETENTION,
-                        result_version=EXTRACTION_RESPONSE_VERSION,
+                        result_version=result_version,
                         result=result.model_dump(mode="json"),
                         eligible_at=None,
                         lease_token=None,
@@ -745,16 +916,16 @@ class PostgresExtractionJobStore:
                 row = update_result.mappings().one_or_none()
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
         if row is None:
             raise ExtractionJobStateError(
-                "Source Extraction job attempt must be owned before it can succeed"
+                "Extraction Job attempt must be owned before it can succeed"
             )
-        job = _to_source_extraction_job(row)
-        if not isinstance(job, SucceededSourceJob):
+        job = _to_extraction_job(row)
+        if not isinstance(job, SucceededExtractionJob):
             raise ExtractionJobStateError(
-                "Source Extraction job completion did not return a succeeded job"
+                "Extraction Job completion did not return a succeeded job"
             )
         return job
 
@@ -764,8 +935,8 @@ class PostgresExtractionJobStore:
         lease_token: UUID,
         error_code: str,
         error_message: str,
-    ) -> FailedSourceJob:
-        """Commit one failure only for a currently owned Source attempt."""
+    ) -> FailedExtractionJob:
+        """Commit one failure only for a currently owned Extraction Job attempt."""
         try:
             async with self._engine.begin() as connection:
                 finished_at = await self._current_time(connection)
@@ -791,26 +962,22 @@ class PostgresExtractionJobStore:
                 row = update_result.mappings().one_or_none()
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
         if row is None:
-            raise ExtractionJobStateError(
-                "Source Extraction job attempt must be owned before it can fail"
-            )
-        job = _to_source_extraction_job(row)
-        if not isinstance(job, FailedSourceJob):
-            raise ExtractionJobStateError(
-                "Source Extraction job completion did not return a failed job"
-            )
+            raise ExtractionJobStateError("Extraction Job attempt must be owned before it can fail")
+        job = _to_extraction_job(row)
+        if not isinstance(job, FailedExtractionJob):
+            raise ExtractionJobStateError("Extraction Job completion did not return a failed job")
         return job
 
-    async def retry_source_attempt(
+    async def retry_attempt(
         self,
         job_id: UUID,
         lease_token: UUID,
         retry_delay: timedelta,
     ) -> bool:
-        """Reschedule one currently owned Source attempt after a positive delay.
+        """Reschedule one currently owned Extraction Job attempt after a positive delay.
 
         Raises:
             ValueError: If retry_delay is not positive.
@@ -837,11 +1004,11 @@ class PostgresExtractionJobStore:
                 return rescheduled.scalar_one_or_none() is not None
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
 
-    async def requeue_source_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
-        """Return one currently owned Source attempt to the immediate queue."""
+    async def requeue_attempt(self, job_id: UUID, lease_token: UUID) -> bool:
+        """Return one currently owned Extraction Job attempt to the immediate queue."""
         try:
             async with self._engine.begin() as connection:
                 now = await self._current_time(connection)
@@ -861,7 +1028,7 @@ class PostgresExtractionJobStore:
                 return requeued.scalar_one_or_none() is not None
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
 
     async def _cleanup_expired(self, connection: AsyncConnection, now: datetime) -> None:
@@ -942,19 +1109,19 @@ class PostgresExtractionJobStore:
                 ).all()
                 if revisions != [CURRENT_SCHEMA_REVISION]:
                     raise ExtractionJobStoreUnavailableError(
-                        "Source Extraction job schema revision is unavailable"
+                        "Extraction Job schema revision is unavailable"
                     )
         except SQLAlchemyError as exc:
             raise ExtractionJobStoreUnavailableError(
-                "Source Extraction job storage is temporarily unavailable"
+                "Extraction Job storage is temporarily unavailable"
             ) from exc
 
 
 async def create_production_extraction_job_store() -> PostgresExtractionJobStore:
-    """Create one verified production Source Extraction job store.
+    """Create one verified production Extraction Job store.
 
     Returns:
-        A verified PostgreSQL-backed Source Extraction job store.
+        A verified PostgreSQL-backed Extraction Job store.
 
     Raises:
         ExtractionJobStoreUnavailableError: If PostgreSQL cannot provide the required
@@ -980,12 +1147,12 @@ async def create_production_extraction_job_store() -> PostgresExtractionJobStore
     return store
 
 
-def _to_admitted_source_job(row: RowMapping) -> AdmittedSourceJob:
+def _to_admitted_extraction_job(row: RowMapping) -> AdmittedExtractionJob:
     """Project one stored admission to its opaque public job identity."""
-    return AdmittedSourceJob(job_id=cast(UUID, row["job_id"]))
+    return AdmittedExtractionJob(job_id=cast(UUID, row["job_id"]))
 
 
-def _to_source_extraction_job(row: RowMapping) -> SourceExtractionJob:
+def _to_extraction_job(row: RowMapping) -> ExtractionJob:
     """Convert one durable database row into an application-owned job snapshot.
 
     Raises:
@@ -996,25 +1163,54 @@ def _to_source_extraction_job(row: RowMapping) -> SourceExtractionJob:
     submitted_at = cast(datetime, row["submitted_at"])
     updated_at = cast(datetime, row["updated_at"])
     attempt_count = cast(int, row["attempt_count"])
+    source_url = row["source_url"]
+    transcript = row["transcript"]
+    market_value = row["market"]
     if status is ExtractionJobStatus.QUEUED or status is ExtractionJobStatus.RUNNING:
-        source_url = row["source_url"]
-        if not isinstance(source_url, str):
-            raise ExtractionJobStateError("Source Extraction job has unsupported active input")
-        market_value = cast(str | None, row["market"])
+        has_source = isinstance(source_url, str)
+        has_transcript = isinstance(transcript, str)
+        if has_source == has_transcript:
+            raise ExtractionJobStateError("Extraction Job has unsupported active input")
+        if market_value is not None and not isinstance(market_value, str):
+            raise ExtractionJobStateError("Extraction Job has an invalid stored market")
         market = SpotifyMarket(market_value) if market_value is not None else None
+
         if status is ExtractionJobStatus.QUEUED:
-            return QueuedSourceJob(
+            if has_source:
+                return QueuedSourceJob(
+                    job_id=job_id,
+                    source_url=source_url,
+                    market=market,
+                    submitted_at=submitted_at,
+                    updated_at=updated_at,
+                    attempt_count=attempt_count,
+                    eligible_at=cast(datetime, row["eligible_at"]),
+                )
+            return QueuedTranscriptJob(
                 job_id=job_id,
-                source_url=source_url,
+                transcript=transcript,
                 market=market,
                 submitted_at=submitted_at,
                 updated_at=updated_at,
                 attempt_count=attempt_count,
                 eligible_at=cast(datetime, row["eligible_at"]),
             )
-        return RunningSourceJob(
+
+        if has_source:
+            return RunningSourceJob(
+                job_id=job_id,
+                source_url=source_url,
+                market=market,
+                submitted_at=submitted_at,
+                updated_at=updated_at,
+                attempt_count=attempt_count,
+                started_at=cast(datetime, row["started_at"]),
+                lease_token=cast(UUID, row["lease_token"]),
+                lease_expires_at=cast(datetime, row["lease_expires_at"]),
+            )
+        return RunningTranscriptJob(
             job_id=job_id,
-            source_url=source_url,
+            transcript=transcript,
             market=market,
             submitted_at=submitted_at,
             updated_at=updated_at,
@@ -1023,9 +1219,12 @@ def _to_source_extraction_job(row: RowMapping) -> SourceExtractionJob:
             lease_token=cast(UUID, row["lease_token"]),
             lease_expires_at=cast(datetime, row["lease_expires_at"]),
         )
+
+    if source_url is not None or transcript is not None or market_value is not None:
+        raise ExtractionJobStateError("Terminal Extraction Job retained active input")
     if status is ExtractionJobStatus.SUCCEEDED:
         result_version = cast(str, row["result_version"])
-        return SucceededSourceJob(
+        return SucceededExtractionJob(
             job_id=job_id,
             submitted_at=submitted_at,
             updated_at=updated_at,
@@ -1037,7 +1236,7 @@ def _to_source_extraction_job(row: RowMapping) -> SourceExtractionJob:
             result=decode_stored_extraction_response(result_version, row["result"]),
         )
     if status is ExtractionJobStatus.FAILED:
-        return FailedSourceJob(
+        return FailedExtractionJob(
             job_id=job_id,
             submitted_at=submitted_at,
             updated_at=updated_at,
@@ -1048,4 +1247,4 @@ def _to_source_extraction_job(row: RowMapping) -> SourceExtractionJob:
             error_code=cast(str, row["error_code"]),
             error_message=cast(str, row["error_message"]),
         )
-    raise ExtractionJobStateError("Source Extraction job has an invalid stored status")
+    raise ExtractionJobStateError("Extraction Job has an invalid stored status")

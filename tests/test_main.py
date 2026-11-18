@@ -1,5 +1,7 @@
 """Application composition and documentation lifecycle tests."""
 
+from uuid import UUID
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -104,8 +106,8 @@ async def test_docs_are_gated_by_environment(
 @pytest.mark.parametrize(
     ("environment", "expected_status"),
     [
-        (Environment.LOCAL, 200),
-        (Environment.STAGING, 200),
+        (Environment.LOCAL, 202),
+        (Environment.STAGING, 202),
         (Environment.PRODUCTION, 404),
     ],
 )
@@ -118,6 +120,7 @@ async def test_internal_transcript_route_is_gated_by_environment(
     monkeypatch.setattr(app_settings, "environment", environment)
     pipeline = _FakePipeline()
     application = create_app()
+    application.state.extraction_job_store = InMemoryExtractionJobStore()
     application.state.extraction_pipeline = pipeline
     transport = ASGITransport(app=application)
 
@@ -128,13 +131,11 @@ async def test_internal_transcript_route_is_gated_by_environment(
         response = await client.post(
             "/api/internal/extractions",
             json={"transcript": "Dune: Part One (2021) was excellent."},
+            headers={"Idempotency-Key": str(UUID("00000000-0000-4000-8000-000000000001"))},
         )
 
     assert response.status_code == expected_status
-    expected_calls = (
-        [("Dune: Part One (2021) was excellent.", None)] if expected_status == 200 else []
-    )
-    assert pipeline.transcript_calls == expected_calls
+    assert pipeline.transcript_calls == []
 
 
 async def test_injected_resource_factories_own_one_resource_per_lifespan() -> None:

@@ -16,10 +16,11 @@ from reelio.extraction.exceptions import (
 )
 from reelio.extraction.job_store import InMemoryExtractionJobStore
 from reelio.extraction.jobs import (
-    FailedSourceJob,
+    FailedExtractionJob,
     QueuedSourceJob,
+    QueuedTranscriptJob,
     RunningSourceJob,
-    SucceededSourceJob,
+    SucceededExtractionJob,
 )
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.service import ExtractionPipeline
@@ -71,6 +72,23 @@ def _pipeline_result(market: SpotifyMarket) -> PipelineResult:
     )
 
 
+def _transcript_pipeline_result(market: SpotifyMarket) -> TranscriptPipelineResult:
+    """Build one known Transcript Submission result without a Source."""
+    return TranscriptPipelineResult(
+        transcript=Transcript(
+            text="Submitted worker transcript.",
+            language="und",
+            method=TranscriptMethod.TEXT_SUBMISSION,
+        ),
+        results=ExtractionResults(
+            screen_works=ScreenWorkResults(movies=[], tv_series=[]),
+            music=MusicResults(tracks=[], music_releases=[]),
+            books=BookResults(books=[]),
+        ),
+        market=market,
+    )
+
+
 class _RecordingPipeline:
     """Record Source pipeline calls and return a prepared pipeline result."""
 
@@ -103,6 +121,46 @@ class _RecordingPipeline:
 
     async def aclose(self) -> None:
         """Release no resources for this deterministic pipeline fake."""
+
+
+class _TranscriptRecordingPipeline(_RecordingPipeline):
+    """Record Transcript execution while preserving Source-path observability."""
+
+    def __init__(self, transcript_result: TranscriptPipelineResult) -> None:
+        """Initialize a pipeline that returns one Transcript Submission result."""
+        super().__init__(_pipeline_result(transcript_result.market))
+        self._transcript_result = transcript_result
+        self.transcript_calls: list[tuple[str, SpotifyMarket | None]] = []
+
+    async def run_transcript(
+        self,
+        transcript_text: str,
+        market: SpotifyMarket | None = None,
+    ) -> TranscriptPipelineResult:
+        """Record and return one prepared Transcript Submission result."""
+        self.transcript_calls.append((transcript_text, market))
+        return self._transcript_result
+
+
+class _TranscriptOutcomePipeline(_TranscriptRecordingPipeline):
+    """Return or raise each prepared Transcript Submission pipeline outcome."""
+
+    def __init__(self, outcomes: list[TranscriptPipelineResult | Exception]) -> None:
+        """Initialize deterministic Transcript Submission pipeline outcomes."""
+        super().__init__(_transcript_pipeline_result(SpotifyMarket("US")))
+        self._outcomes = outcomes
+
+    async def run_transcript(
+        self,
+        transcript_text: str,
+        market: SpotifyMarket | None = None,
+    ) -> TranscriptPipelineResult:
+        """Return or raise the next Transcript Submission outcome."""
+        self.transcript_calls.append((transcript_text, market))
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 class _OutcomePipeline(_RecordingPipeline):
@@ -158,6 +216,36 @@ async def test_run_once_delivers_the_exact_source_and_requested_market() -> None
     assert pipeline.calls == [(_SUBMITTED_URL, SpotifyMarket("JP"))]
 
 
+async def test_run_once_delivers_transcript_without_calling_the_source_path() -> None:
+    """Run a claimed Transcript Job through the dedicated pipeline entry point."""
+    job_id = UUID("00000000-0000-4000-8000-000000000002")
+    transcript = "Dune: Part One (2021) was excellent."
+    store = InMemoryExtractionJobStore(uuid_factory=lambda: job_id)
+    await store.admit_transcript(
+        transcript,
+        SpotifyMarket("JP"),
+        _OWNER_DIGEST,
+        _IDEMPOTENCY_KEY,
+    )
+    pipeline = _TranscriptRecordingPipeline(_transcript_pipeline_result(SpotifyMarket("JP")))
+    worker = ExtractionJobWorker(store, pipeline)
+
+    assert await worker.run_once() is True
+    stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
+
+    assert pipeline.calls == []
+    assert pipeline.transcript_calls == [(transcript, SpotifyMarket("JP"))]
+    assert isinstance(stored, SucceededExtractionJob)
+    response = stored.result.model_dump(mode="json")
+    assert response["market"] == "JP"
+    assert response["transcript"] == {
+        "text": "Submitted worker transcript.",
+        "language": "und",
+        "method": "text_submission",
+    }
+    assert "source" not in response
+
+
 async def test_run_once_persists_the_existing_mapper_response() -> None:
     """Store the public response mapped from the pipeline's Source result."""
     job_id = UUID("00000000-0000-4000-8000-000000000001")
@@ -168,7 +256,7 @@ async def test_run_once_persists_the_existing_mapper_response() -> None:
     assert await worker.run_once() is True
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
 
-    assert isinstance(stored, SucceededSourceJob)
+    assert isinstance(stored, SucceededExtractionJob)
     assert not hasattr(stored, "source_url")
     assert not hasattr(stored, "market")
     assert stored.result.model_dump(mode="json") == {
@@ -218,7 +306,7 @@ async def test_run_once_commits_an_empty_successful_result() -> None:
     assert await worker.run_once() is True
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
 
-    assert isinstance(stored, SucceededSourceJob)
+    assert isinstance(stored, SucceededExtractionJob)
     assert stored.result.results.movies == []
     assert stored.result.results.tv_series == []
     assert stored.result.results.tracks == []
@@ -412,7 +500,7 @@ async def test_run_until_idle_uses_two_slots_then_claims_the_third_job() -> None
     assert await worker_run == 3
     for job_id in job_ids:
         completed_job = await store.get_for_owner(job_id, _OWNER_DIGEST)
-        assert isinstance(completed_job, SucceededSourceJob)
+        assert isinstance(completed_job, SucceededExtractionJob)
 
 
 async def test_run_forever_claims_work_admitted_after_the_worker_becomes_idle() -> None:
@@ -442,17 +530,18 @@ async def test_run_forever_claims_work_admitted_after_the_worker_becomes_idle() 
 
         for _ in range(20):
             stored = await store.get_for_owner(admitted.job_id, _OWNER_DIGEST)
-            if isinstance(stored, SucceededSourceJob):
+            if isinstance(stored, SucceededExtractionJob):
                 break
             await asyncio.sleep(0)
 
-        assert isinstance(stored, SucceededSourceJob)
+        assert isinstance(stored, SucceededExtractionJob)
         assert pipeline.calls == [(_SUBMITTED_URL, SpotifyMarket("US"))]
     finally:
         await worker.shutdown()
         worker_task.cancel()
         with suppress(asyncio.CancelledError):
             await worker_task
+
 
 async def test_public_job_lifecycle_runs_the_real_pipeline_and_mapper() -> None:
     """Expose queued, running, then the mapped successful Extraction response."""
@@ -520,6 +609,7 @@ async def test_public_job_lifecycle_runs_the_real_pipeline_and_mapper() -> None:
                 json={"url": _SUBMITTED_URL, "market": "JP"},
                 headers={"Idempotency-Key": str(_IDEMPOTENCY_KEY)},
             )
+
             queued = await client.get(f"/api/extraction-jobs/{job_id}")
             worker_run = asyncio.create_task(worker.run_until_idle())
             await source_provider.started.wait()
@@ -541,6 +631,53 @@ async def test_public_job_lifecycle_runs_the_real_pipeline_and_mapper() -> None:
     for response in (queued, running, succeeded):
         assert response.status_code == 200
         assert response.headers["Cache-Control"] == "no-store"
+
+
+async def test_internal_transcript_job_http_lifecycle_bypasses_the_source_provider() -> None:
+    """Run an admitted Transcript Job end to end without Source or Textify acquisition."""
+    job_id = UUID("00000000-0000-4000-8000-000000000004")
+    submitted_transcript = "Dune: Part One (2021) was excellent."
+    store = InMemoryExtractionJobStore(uuid_factory=lambda: job_id)
+    source_provider = _BlockingSourceTranscriptProvider()
+    pipeline = ExtractionPipeline(
+        source_transcript_provider=source_provider,
+        interpretation_service=FakeInterpretationService(),
+        result_aggregator=FakeResultAggregator(),
+    )
+    worker = ExtractionJobWorker(store, pipeline)
+
+    async def pipeline_factory() -> ExtractionPipeline:
+        return pipeline
+
+    async def job_store_factory() -> InMemoryExtractionJobStore:
+        return store
+
+    application = create_app(
+        pipeline_factory=pipeline_factory,
+        job_store_factory=job_store_factory,
+    )
+
+    async with application.router.lifespan_context(application):
+        transport = ASGITransport(app=application)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            admitted = await client.post(
+                "/api/internal/extractions",
+                json={"transcript": submitted_transcript, "market": "JP"},
+                headers={"Idempotency-Key": str(_IDEMPOTENCY_KEY)},
+            )
+            assert await worker.run_until_idle() == 1
+            succeeded = await client.get(f"/api/extraction-jobs/{job_id}")
+
+    assert admitted.status_code == 202
+    assert succeeded.status_code == 200
+    assert succeeded.json()["status"] == "succeeded"
+    assert succeeded.json()["result"]["transcript"] == {
+        "text": submitted_transcript,
+        "language": "und",
+        "method": "text_submission",
+    }
+    assert "source" not in succeeded.json()["result"]
+    assert source_provider.calls == []
 
 
 class _MutableClock:
@@ -625,11 +762,11 @@ async def test_terminal_pipeline_failure_commits_without_retrying() -> None:
     assert await worker.run_once() is False
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
 
-    assert isinstance(stored, FailedSourceJob)
+    assert isinstance(stored, FailedExtractionJob)
     assert stored.attempt_count == 1
     assert stored.error_code == "invalid_source"
     assert stored.error_message == "Invalid source URL."
-    assert await store.claim_next_source() is None
+    assert await store.claim_next() is None
     assert not hasattr(stored, "source_url")
     assert not hasattr(stored, "market")
 
@@ -658,10 +795,51 @@ async def test_transient_pipeline_failure_retries_then_commits_success() -> None
 
     assert await worker.run_once() is True
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
-    assert isinstance(stored, SucceededSourceJob)
+    assert isinstance(stored, SucceededExtractionJob)
     assert stored.attempt_count == 2
 
     assert not hasattr(stored, "source_url")
+    assert not hasattr(stored, "market")
+
+
+async def test_transcript_pipeline_timeouts_retry_then_terminalize() -> None:
+    """Apply retry and terminal-error lifecycle semantics to Transcript Jobs."""
+    job_id = UUID("00000000-0000-4000-8000-000000000003")
+    transcript = "Dune: Part One (2021) was excellent."
+    clock = _MutableClock()
+    store = InMemoryExtractionJobStore(clock=clock, uuid_factory=lambda: job_id)
+    await store.admit_transcript(transcript, None, _OWNER_DIGEST, _IDEMPOTENCY_KEY)
+    pipeline = _TranscriptOutcomePipeline(
+        [PipelineTimeoutError("Pipeline request timed out.") for _ in range(3)]
+    )
+    worker = ExtractionJobWorker(store, pipeline, jitter=lambda: 0.0)
+
+    assert await worker.run_once() is False
+    first_retry = await store.get_for_owner(job_id, _OWNER_DIGEST)
+    assert isinstance(first_retry, QueuedTranscriptJob)
+    assert first_retry.attempt_count == 1
+    assert first_retry.eligible_at == clock.now + timedelta(seconds=1)
+
+    clock.advance(1)
+
+    assert await worker.run_once() is False
+    second_retry = await store.get_for_owner(job_id, _OWNER_DIGEST)
+    assert isinstance(second_retry, QueuedTranscriptJob)
+    assert second_retry.attempt_count == 2
+    assert second_retry.eligible_at == clock.now + timedelta(seconds=2)
+
+    clock.advance(2)
+
+    assert await worker.run_once() is False
+    stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
+
+    assert pipeline.calls == []
+    assert pipeline.transcript_calls == [(transcript, None)] * 3
+    assert isinstance(stored, FailedExtractionJob)
+    assert stored.attempt_count == 3
+    assert stored.error_code == "pipeline_timeout"
+    assert stored.error_message == "Pipeline request timed out."
+    assert not hasattr(stored, "transcript")
     assert not hasattr(stored, "market")
 
 
@@ -690,7 +868,7 @@ async def test_third_transient_pipeline_failure_commits_its_safe_error() -> None
     clock.advance(2)
     assert await worker.run_once() is False
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
-    assert isinstance(stored, FailedSourceJob)
+    assert isinstance(stored, FailedExtractionJob)
     assert stored.attempt_count == 3
     assert stored.error_code == "pipeline_timeout"
     assert stored.error_message == "Pipeline request timed out."
@@ -711,7 +889,7 @@ async def test_unexpected_pipeline_failure_commits_generic_safe_error() -> None:
     assert await worker.run_once() is False
     stored = await store.get_for_owner(job_id, _OWNER_DIGEST)
 
-    assert isinstance(stored, FailedSourceJob)
+    assert isinstance(stored, FailedExtractionJob)
     assert stored.error_code == INTERNAL_ERROR_CODE
     assert stored.error_message == INTERNAL_ERROR_MESSAGE
 
@@ -735,9 +913,20 @@ async def test_stale_failed_attempt_cannot_terminalize_a_reclaimed_job() -> None
         ) -> PipelineResult:
             del url, market
             clock.advance(60)
-            replacement = await store.claim_next_source()
+            replacement = await store.claim_next()
             assert replacement is not None
             raise InvalidSourceError("Invalid source URL.")
+
+        async def run_transcript(
+            self,
+            transcript_text: str,
+            market: SpotifyMarket | None = None,
+        ) -> TranscriptPipelineResult:
+            del transcript_text, market
+            raise AssertionError("unexpected transcript pipeline call")
+
+        async def aclose(self) -> None:
+            """Release no resources for this deterministic pipeline fake."""
 
     worker = ExtractionJobWorker(store, _ReclaimingFailurePipeline())
 
@@ -840,7 +1029,7 @@ async def test_shutdown_requeues_only_still_owned_attempts_without_claiming_next
     worker_run = asyncio.create_task(worker.run_until_idle())
     await pipeline.started.wait()
     clock.advance(60)
-    reclaimed = await store.claim_next_source()
+    reclaimed = await store.claim_next()
 
     assert reclaimed is not None
     assert reclaimed.job_id == first_job_id
@@ -884,4 +1073,4 @@ async def test_direct_worker_cancellation_leaves_running_work_for_lease_recovery
 
     assert await second_worker.run_once() is True
     recovered = await store.get_for_owner(job_id, _OWNER_DIGEST)
-    assert isinstance(recovered, SucceededSourceJob)
+    assert isinstance(recovered, SucceededExtractionJob)

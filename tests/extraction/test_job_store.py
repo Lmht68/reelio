@@ -10,20 +10,24 @@ import pytest
 from reelio.extraction.job_store import InMemoryExtractionJobStore
 from reelio.extraction.jobs import (
     EXTRACTION_RESPONSE_VERSION,
-    AdmittedSourceJob,
+    TRANSCRIPT_EXTRACTION_RESPONSE_VERSION,
+    AdmittedExtractionJob,
     ExtractionJobCapacityExceededError,
     ExtractionJobStateError,
     ExtractionJobStatus,
-    FailedSourceJob,
+    FailedExtractionJob,
     QueuedSourceJob,
+    QueuedTranscriptJob,
     RunningSourceJob,
-    SucceededSourceJob,
+    RunningTranscriptJob,
+    SucceededExtractionJob,
     decode_stored_extraction_response,
 )
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.schemas import ExtractResponse
+from reelio.extraction.schemas import ExtractResponse, TranscriptExtractResponse
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+_SUBMITTED_TRANSCRIPT = "Dune: Part One (2021) was excellent."
 _SUBMITTED_AT = datetime(2026, 10, 15, tzinfo=UTC)
 
 _OWNER_A = bytes(range(32))
@@ -79,20 +83,37 @@ def _response() -> ExtractResponse:
     )
 
 
-def test_stored_result_decoder_accepts_only_the_current_response_contract() -> None:
-    """Reject unsupported versions and malformed durable successful responses."""
-    stored_response = _response().model_dump(mode="json")
+def _transcript_response() -> TranscriptExtractResponse:
+    """Build one known successful Transcript Submission response."""
+    response_data = _response().model_dump(mode="json")
+    del response_data["source"]
+    response_data["transcript"]["method"] = "text_submission"
+    return TranscriptExtractResponse.model_validate(response_data)
 
-    decoded_response = decode_stored_extraction_response(
+
+def test_stored_result_decoder_selects_the_recorded_response_contract() -> None:
+    """Decode Source and Transcript Submission results by their stored versions."""
+    source_response = _response().model_dump(mode="json")
+    transcript_response = _transcript_response().model_dump(mode="json")
+
+    decoded_source_response = decode_stored_extraction_response(
         EXTRACTION_RESPONSE_VERSION,
-        stored_response,
+        source_response,
+    )
+    decoded_transcript_response = decode_stored_extraction_response(
+        TRANSCRIPT_EXTRACTION_RESPONSE_VERSION,
+        transcript_response,
     )
 
-    assert decoded_response.model_dump(mode="json") == stored_response
+    assert decoded_source_response.model_dump(mode="json") == source_response
+    assert isinstance(decoded_transcript_response, TranscriptExtractResponse)
+    assert decoded_transcript_response.model_dump(mode="json") == transcript_response
     with pytest.raises(ExtractionJobStateError, match="unsupported stored result version"):
-        decode_stored_extraction_response("extraction-response-v2", stored_response)
+        decode_stored_extraction_response("extraction-response-v2", source_response)
     with pytest.raises(ExtractionJobStateError, match="malformed stored result"):
         decode_stored_extraction_response(EXTRACTION_RESPONSE_VERSION, {})
+    with pytest.raises(ExtractionJobStateError, match="malformed stored result"):
+        decode_stored_extraction_response(TRANSCRIPT_EXTRACTION_RESPONSE_VERSION, {})
 
 
 def _uuid_factory(*job_ids: UUID) -> Callable[[], UUID]:
@@ -137,7 +158,7 @@ async def _admit(
     market: SpotifyMarket | None = None,
     owner_digest: bytes = _OWNER_A,
     idempotency_key: UUID = _DEFAULT_IDEMPOTENCY_KEY,
-) -> AdmittedSourceJob:
+) -> AdmittedExtractionJob:
     """Admit one Source job with a deterministic anonymous owner."""
     return await store.admit_source(
         source_url,
@@ -145,6 +166,130 @@ async def _admit(
         owner_digest=owner_digest,
         idempotency_key=idempotency_key,
     )
+
+
+async def _admit_transcript(
+    store: InMemoryExtractionJobStore,
+    transcript: str = _SUBMITTED_TRANSCRIPT,
+    *,
+    market: SpotifyMarket | None = None,
+    owner_digest: bytes = _OWNER_A,
+    idempotency_key: UUID = _DEFAULT_IDEMPOTENCY_KEY,
+) -> AdmittedExtractionJob:
+    """Admit one Transcript Submission Job with a deterministic anonymous owner."""
+    return await store.admit_transcript(
+        transcript,
+        market=market,
+        owner_digest=owner_digest,
+        idempotency_key=idempotency_key,
+    )
+
+
+async def test_transcript_admission_preserves_input_and_owner_scoped_replay() -> None:
+    """Persist one Transcript Submission input and replay its committed identity."""
+    job_id = UUID("00000000-0000-4000-8000-000000000003")
+    store = _store(job_id)
+
+    admitted = await _admit_transcript(store, market=SpotifyMarket("JP"))
+    replayed = await _admit_transcript(
+        store,
+        "A changed transcript.",
+        market=SpotifyMarket("US"),
+    )
+    stored = await store.get_for_owner(job_id, _OWNER_A)
+
+    assert admitted == AdmittedExtractionJob(job_id=job_id)
+    assert replayed == admitted
+    assert isinstance(stored, QueuedTranscriptJob)
+    assert stored.transcript == _SUBMITTED_TRANSCRIPT
+    assert stored.market == SpotifyMarket("JP")
+    assert await store.get_for_owner(job_id, _OWNER_B) is None
+
+
+async def test_transcript_and_source_jobs_share_capacity_and_claim_order() -> None:
+    """Count both variants against capacity and claim the oldest eligible input first."""
+    transcript_job_id = UUID("00000000-0000-4000-8000-000000000004")
+    source_job_id = UUID("00000000-0000-4000-8000-000000000005")
+    clock = _MutableClock()
+    store = InMemoryExtractionJobStore(
+        clock=clock,
+        uuid_factory=_uuid_factory(transcript_job_id, source_job_id),
+        active_job_cap=2,
+    )
+    await _admit_transcript(store, idempotency_key=_idempotency_key(1))
+    clock.advance(1)
+    await _admit(store, idempotency_key=_idempotency_key(2))
+
+    with pytest.raises(ExtractionJobCapacityExceededError):
+        await _admit_transcript(store, idempotency_key=_idempotency_key(3))
+
+    first_claim = await store.claim_next()
+    second_claim = await store.claim_next()
+
+    assert isinstance(first_claim, RunningTranscriptJob)
+    assert first_claim.job_id == transcript_job_id
+    assert isinstance(second_claim, RunningSourceJob)
+    assert second_claim.job_id == source_job_id
+
+
+async def test_transcript_retry_and_requeue_preserve_its_input_variant() -> None:
+    """Recreate queued Transcript jobs without converting them to Source jobs."""
+    job_id = UUID("00000000-0000-4000-8000-000000000006")
+    clock = _MutableClock()
+    store = InMemoryExtractionJobStore(
+        clock=clock,
+        uuid_factory=lambda: job_id,
+        lease_token_factory=iter((_lease_token(1), _lease_token(2))).__next__,
+    )
+    await _admit_transcript(store, market=SpotifyMarket("JP"))
+
+    first_attempt = await store.claim_next()
+    assert isinstance(first_attempt, RunningTranscriptJob)
+    assert await store.retry_attempt(
+        job_id,
+        first_attempt.lease_token,
+        timedelta(seconds=10),
+    )
+    after_retry = await store.get_for_owner(job_id, _OWNER_A)
+
+    assert isinstance(after_retry, QueuedTranscriptJob)
+    assert after_retry.transcript == _SUBMITTED_TRANSCRIPT
+    assert after_retry.market == SpotifyMarket("JP")
+    assert after_retry.eligible_at == clock.now + timedelta(seconds=10)
+
+    clock.advance(10)
+    second_attempt = await store.claim_next()
+    assert isinstance(second_attempt, RunningTranscriptJob)
+    assert await store.requeue_attempt(job_id, second_attempt.lease_token)
+    after_requeue = await store.get_for_owner(job_id, _OWNER_A)
+
+    assert isinstance(after_requeue, QueuedTranscriptJob)
+    assert after_requeue.transcript == _SUBMITTED_TRANSCRIPT
+    assert after_requeue.market == SpotifyMarket("JP")
+    assert after_requeue.eligible_at == clock.now
+
+
+async def test_transcript_success_uses_its_response_version_and_clears_input() -> None:
+    """Retain only the versioned Transcript response after terminal commitment."""
+    job_id = UUID("00000000-0000-4000-8000-000000000007")
+    store = _store(job_id)
+    await _admit_transcript(store, market=SpotifyMarket("JP"))
+    running = await store.claim_next()
+
+    assert isinstance(running, RunningTranscriptJob)
+    completed = await store.complete_success(
+        job_id,
+        running.lease_token,
+        _transcript_response(),
+    )
+    stored = await store.get_for_owner(job_id, _OWNER_A)
+
+    assert completed.result_version == TRANSCRIPT_EXTRACTION_RESPONSE_VERSION
+    assert isinstance(completed.result, TranscriptExtractResponse)
+    assert not hasattr(completed, "transcript")
+    assert not hasattr(completed, "market")
+    assert isinstance(stored, SucceededExtractionJob)
+    assert stored.result.model_dump(mode="json") == _transcript_response().model_dump(mode="json")
 
 
 @pytest.mark.parametrize("active_job_cap", [0, -1])
@@ -171,7 +316,7 @@ async def test_concurrent_admission_caps_active_jobs_and_releases_rejected_keys(
     admitted = [
         (idempotency_key, outcome)
         for idempotency_key, outcome in zip(idempotency_keys, outcomes, strict=True)
-        if isinstance(outcome, AdmittedSourceJob)
+        if isinstance(outcome, AdmittedExtractionJob)
     ]
     rejected_keys = [
         idempotency_key
@@ -185,7 +330,7 @@ async def test_concurrent_admission_caps_active_jobs_and_releases_rejected_keys(
     replayed = await _admit(store, idempotency_key=admitted[0][0])
     assert replayed == admitted[0][1]
 
-    running = await store.claim_next_source()
+    running = await store.claim_next()
     assert running is not None
     await store.complete_success(running.job_id, running.lease_token, _response())
 
@@ -230,7 +375,7 @@ async def test_admission_returns_one_deterministic_job_identity() -> None:
     admitted = await _admit(store)
     stored = await store.get_for_owner(job_id, _OWNER_A)
 
-    assert admitted == AdmittedSourceJob(job_id=job_id)
+    assert admitted == AdmittedExtractionJob(job_id=job_id)
     assert isinstance(stored, QueuedSourceJob)
     assert stored.source_url == _SUBMITTED_URL
     assert stored.market is None
@@ -258,7 +403,7 @@ async def test_claims_oldest_queued_job_by_submission_time_then_identifier() -> 
         idempotency_key=_idempotency_key(2),
     )
 
-    claimed = await store.claim_next_source()
+    claimed = await store.claim_next()
 
     assert claimed is not None
     assert claimed.job_id == earlier_job_id
@@ -272,8 +417,8 @@ async def test_claim_never_returns_one_job_twice() -> None:
     store = _store(job_id)
     await _admit(store)
 
-    first_claim = await store.claim_next_source()
-    second_claim = await store.claim_next_source()
+    first_claim = await store.claim_next()
+    second_claim = await store.claim_next()
 
     assert first_claim is not None
     assert first_claim.job_id == job_id
@@ -290,19 +435,19 @@ async def test_retry_delays_the_next_claim_and_issues_a_fresh_lease() -> None:
         lease_token_factory=iter((_lease_token(1), _lease_token(2))).__next__,
     )
     await _admit(store)
-    first_attempt = await store.claim_next_source()
+    first_attempt = await store.claim_next()
 
     assert first_attempt is not None
     assert first_attempt.attempt_count == 1
-    assert await store.retry_source_attempt(
+    assert await store.retry_attempt(
         job_id,
         first_attempt.lease_token,
         timedelta(seconds=10),
     )
-    assert await store.claim_next_source() is None
+    assert await store.claim_next() is None
 
     clock.advance(10)
-    second_attempt = await store.claim_next_source()
+    second_attempt = await store.claim_next()
 
     assert second_attempt is not None
     assert second_attempt.attempt_count == 2
@@ -320,33 +465,33 @@ async def test_final_requeued_attempt_becomes_a_terminal_internal_failure() -> N
     )
     await _admit(store)
 
-    first_attempt = await store.claim_next_source()
+    first_attempt = await store.claim_next()
     assert first_attempt is not None
-    assert await store.retry_source_attempt(
+    assert await store.retry_attempt(
         job_id,
         first_attempt.lease_token,
         timedelta(seconds=1),
     )
     clock.advance(1)
 
-    second_attempt = await store.claim_next_source()
+    second_attempt = await store.claim_next()
     assert second_attempt is not None
-    assert await store.retry_source_attempt(
+    assert await store.retry_attempt(
         job_id,
         second_attempt.lease_token,
         timedelta(seconds=1),
     )
     clock.advance(1)
 
-    third_attempt = await store.claim_next_source()
+    third_attempt = await store.claim_next()
     assert third_attempt is not None
     assert third_attempt.attempt_count == 3
-    assert await store.requeue_source_attempt(job_id, third_attempt.lease_token)
+    assert await store.requeue_attempt(job_id, third_attempt.lease_token)
 
-    assert await store.claim_next_source() is None
+    assert await store.claim_next() is None
     stored = await store.get_for_owner(job_id, _OWNER_A)
 
-    assert isinstance(stored, FailedSourceJob)
+    assert isinstance(stored, FailedExtractionJob)
     assert stored.error_code == "internal_error"
     assert stored.error_message == "An unexpected error occurred."
     assert stored.expires_at == clock.now + timedelta(days=7)
@@ -365,32 +510,32 @@ async def test_expired_final_attempt_becomes_a_terminal_internal_failure() -> No
     )
     await _admit(store)
 
-    first_attempt = await store.claim_next_source()
+    first_attempt = await store.claim_next()
     assert first_attempt is not None
-    assert await store.retry_source_attempt(
+    assert await store.retry_attempt(
         job_id,
         first_attempt.lease_token,
         timedelta(seconds=1),
     )
     clock.advance(1)
 
-    second_attempt = await store.claim_next_source()
+    second_attempt = await store.claim_next()
     assert second_attempt is not None
-    assert await store.retry_source_attempt(
+    assert await store.retry_attempt(
         job_id,
         second_attempt.lease_token,
         timedelta(seconds=1),
     )
     clock.advance(1)
 
-    third_attempt = await store.claim_next_source()
+    third_attempt = await store.claim_next()
     assert third_attempt is not None
     clock.advance(60)
 
-    assert await store.claim_next_source() is None
+    assert await store.claim_next() is None
     stored = await store.get_for_owner(job_id, _OWNER_A)
 
-    assert isinstance(stored, FailedSourceJob)
+    assert isinstance(stored, FailedExtractionJob)
     assert stored.error_code == "internal_error"
     assert stored.error_message == "An unexpected error occurred."
     assert stored.expires_at == clock.now + timedelta(days=7)
@@ -403,7 +548,7 @@ async def test_running_job_transitions_to_versioned_succeeded_response() -> None
     job_id = UUID("00000000-0000-4000-8000-000000000001")
     store = _store(job_id)
     await _admit(store)
-    running = await store.claim_next_source()
+    running = await store.claim_next()
 
     assert running is not None
     completed = await store.complete_success(job_id, running.lease_token, _response())
@@ -435,7 +580,7 @@ async def test_admission_replays_the_original_job_for_the_same_owner_and_key() -
     store = _store(job_id)
 
     admitted = await _admit(store)
-    await store.claim_next_source()
+    await store.claim_next()
     replayed = await _admit(
         store,
         "https://www.youtube.com/watch?v=changed",
@@ -483,7 +628,7 @@ async def test_claimed_attempt_has_a_sixty_second_lease_and_renews_from_now() ->
     )
     await _admit(store)
 
-    claimed = await store.claim_next_source()
+    claimed = await store.claim_next()
 
     assert claimed is not None
     assert claimed.lease_token == _lease_token(1)
@@ -491,7 +636,7 @@ async def test_claimed_attempt_has_a_sixty_second_lease_and_renews_from_now() ->
 
     clock.advance(15)
 
-    assert await store.renew_source_attempt(job_id, claimed.lease_token) is True
+    assert await store.renew_attempt(job_id, claimed.lease_token) is True
     renewed = await store.get_for_owner(job_id, _OWNER_A)
 
     assert isinstance(renewed, RunningSourceJob)
@@ -510,13 +655,13 @@ async def test_expired_attempt_is_reclaimed_at_its_exact_expiration_boundary() -
         lease_token_factory=iter((_lease_token(1), _lease_token(2))).__next__,
     )
     await _admit(store)
-    original = await store.claim_next_source()
+    original = await store.claim_next()
 
     assert original is not None
     clock.advance(60)
 
-    assert await store.renew_source_attempt(job_id, original.lease_token) is False
-    reclaimed = await store.claim_next_source()
+    assert await store.renew_attempt(job_id, original.lease_token) is False
+    reclaimed = await store.claim_next()
 
     assert reclaimed is not None
     assert reclaimed.job_id == job_id
@@ -536,11 +681,11 @@ async def test_reclaimed_attempt_rejects_stale_terminal_and_requeue_writes() -> 
         lease_token_factory=iter((_lease_token(1), _lease_token(2))).__next__,
     )
     await _admit(store)
-    original = await store.claim_next_source()
+    original = await store.claim_next()
 
     assert original is not None
     clock.advance(60)
-    reclaimed = await store.claim_next_source()
+    reclaimed = await store.claim_next()
 
     assert reclaimed is not None
     with pytest.raises(ExtractionJobStateError):
@@ -552,9 +697,9 @@ async def test_reclaimed_attempt_rejects_stale_terminal_and_requeue_writes() -> 
             "pipeline_failed",
             "Source pipeline failed.",
         )
-    assert await store.requeue_source_attempt(job_id, original.lease_token) is False
+    assert await store.requeue_attempt(job_id, original.lease_token) is False
     assert (
-        await store.retry_source_attempt(
+        await store.retry_attempt(
             job_id,
             original.lease_token,
             timedelta(seconds=1),
@@ -576,7 +721,7 @@ async def test_running_job_transitions_to_expiring_failed_response_without_input
         lease_token_factory=lambda: _lease_token(1),
     )
     await _admit(store, market=SpotifyMarket("JP"))
-    running = await store.claim_next_source()
+    running = await store.claim_next()
 
     assert running is not None
     completed = await store.complete_failure(
@@ -605,14 +750,14 @@ async def test_terminal_jobs_are_hidden_at_the_exact_expiration_boundary() -> No
     )
     await _admit(store, idempotency_key=_idempotency_key(1))
     await _admit(store, idempotency_key=_idempotency_key(2))
-    successful_attempt = await store.claim_next_source()
+    successful_attempt = await store.claim_next()
     assert successful_attempt is not None
     await store.complete_success(
         successful_attempt.job_id,
         successful_attempt.lease_token,
         _response(),
     )
-    failed_attempt = await store.claim_next_source()
+    failed_attempt = await store.claim_next()
     assert failed_attempt is not None
     await store.complete_failure(
         failed_attempt.job_id,
@@ -625,11 +770,11 @@ async def test_terminal_jobs_are_hidden_at_the_exact_expiration_boundary() -> No
 
     assert isinstance(
         await store.get_for_owner(succeeded_job_id, _OWNER_A),
-        SucceededSourceJob,
+        SucceededExtractionJob,
     )
     assert isinstance(
         await store.get_for_owner(failed_job_id, _OWNER_A),
-        FailedSourceJob,
+        FailedExtractionJob,
     )
 
     clock.now += timedelta(microseconds=1)
@@ -653,7 +798,7 @@ async def test_admission_cleanup_deletes_one_ordered_batch_without_touching_acti
     )
     for number, job_id in enumerate(terminal_job_ids, start=1):
         await _admit(store, idempotency_key=_idempotency_key(number))
-        attempt = await store.claim_next_source()
+        attempt = await store.claim_next()
         assert attempt is not None
         assert attempt.job_id == job_id
         await store.complete_success(job_id, attempt.lease_token, _response())
@@ -661,19 +806,17 @@ async def test_admission_cleanup_deletes_one_ordered_batch_without_touching_acti
 
     clock.now += timedelta(days=7)
 
-    active_attempt = await store.claim_next_source()
+    active_attempt = await store.claim_next()
 
     assert active_attempt is not None
     assert active_attempt.job_id == active_job_id
     remaining_terminal_ids = {
         job_id
         for job_id, job in store._jobs.items()
-        if isinstance(job, SucceededSourceJob | FailedSourceJob)
+        if isinstance(job, SucceededExtractionJob | FailedExtractionJob)
     }
     assert remaining_terminal_ids == {terminal_job_ids[-1]}
-    assert _idempotency_key(1) not in {
-        key for owner, key in store._admissions if owner == _OWNER_A
-    }
+    assert _idempotency_key(1) not in {key for owner, key in store._admissions if owner == _OWNER_A}
     assert store._admissions[(_OWNER_A, _idempotency_key(101))] == terminal_job_ids[-1]
 
     replacement = await _admit(store, idempotency_key=_idempotency_key(1))

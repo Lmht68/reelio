@@ -1,5 +1,6 @@
-"""Admission and status routing for durable Source Extraction jobs."""
+"""Admission and status routing for durable Extraction Jobs."""
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated, cast
 from uuid import UUID
 
@@ -11,32 +12,38 @@ from reelio.extraction import schemas as extraction_schemas
 from reelio.extraction.anonymous_owner import (
     ANONYMOUS_OWNER_COOKIE_NAME,
     AnonymousOwnerManager,
+    ResolvedAnonymousOwner,
 )
 from reelio.extraction.jobs import (
+    AdmittedExtractionJob,
     ExtractionJobCapacityExceededError,
     ExtractionJobStore,
     ExtractionJobStoreUnavailableError,
-    FailedSourceJob,
+    FailedExtractionJob,
     QueuedSourceJob,
+    QueuedTranscriptJob,
     RunningSourceJob,
-    SucceededSourceJob,
+    RunningTranscriptJob,
+    SucceededExtractionJob,
 )
 
 router = APIRouter(prefix="/api", tags=["extraction jobs"])
+internal_router = APIRouter(prefix="/api/internal", tags=["internal extraction"])
 
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _POLL_HEADERS = {**_NO_STORE_HEADERS, "Retry-After": "1"}
 _UNAVAILABLE_HEADERS = {**_NO_STORE_HEADERS, "Retry-After": "2"}
+_Admission = Callable[[], Awaitable[AdmittedExtractionJob]]
 
 
 def get_job_store(request: Request) -> ExtractionJobStore:
-    """Provide the lifespan-owned Source Extraction job store.
+    """Provide the lifespan-owned Extraction Job store.
 
     Args:
         request: Current request whose application owns the job store.
 
     Returns:
-        The application-owned durable Source Extraction job store.
+        The application-owned durable Extraction Job store.
     """
     return cast(ExtractionJobStore, request.app.state.extraction_job_store)
 
@@ -67,12 +74,12 @@ IdempotencyKeyHeader = Annotated[UUID, Header(alias="Idempotency-Key")]
 @router.post(
     "/extraction-jobs",
     status_code=status.HTTP_202_ACCEPTED,
-    response_model=job_schemas.AcceptedSourceExtractionJob,
+    response_model=job_schemas.AcceptedExtractionJob,
     responses={
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "model": extraction_schemas.ErrorResponse,
             "description": (
-                "Source Extraction admission is temporarily unavailable because service "
+                "Extraction Job admission is temporarily unavailable because service "
                 "capacity is full or durable storage is unavailable."
             ),
         },
@@ -85,7 +92,7 @@ async def admit_source_extraction_job(
     owner_manager: AnonymousOwnerManagerDependency,
     owner_cookie: OwnerCookie = None,
 ) -> JSONResponse:
-    """Commit an owner-scoped queued Source Extraction job.
+    """Commit an owner-scoped queued Source Extraction Job.
 
     Args:
         payload: Validated Source URL and optional requested Effective Market.
@@ -99,62 +106,127 @@ async def admit_source_extraction_job(
         owner cookie.
     """
     owner = owner_manager.resolve_or_issue(owner_cookie)
-    try:
-        job = await store.admit_source(
+    return await _admit_job(
+        lambda: store.admit_source(
             payload.url,
             payload.market,
             owner.digest,
             idempotency_key,
-        )
+        ),
+        owner,
+        owner_manager,
+    )
+
+
+@internal_router.post(
+    "/extractions",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=job_schemas.AcceptedExtractionJob,
+    summary="Queue submitted Transcript text for extraction",
+    description=(
+        "Accept normalized Transcript text supplied directly for internal testing and "
+        "commit an asynchronous Extraction Job. The job bypasses Source inspection and "
+        "Transcript acquisition, then returns its unchanged Transcript Submission "
+        "response from its job status resource. The optional market must use uppercase "
+        "ISO 3166-1 alpha-2 syntax; an omitted market uses configured US."
+    ),
+    response_description="Queued Transcript Submission Extraction Job identity.",
+    responses={
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "model": extraction_schemas.ErrorResponse,
+            "description": (
+                "Extraction Job admission is temporarily unavailable because service "
+                "capacity is full or durable storage is unavailable."
+            ),
+        },
+    },
+)
+async def admit_transcript_extraction_job(
+    payload: extraction_schemas.TranscriptExtractRequest,
+    idempotency_key: IdempotencyKeyHeader,
+    store: JobStoreDependency,
+    owner_manager: AnonymousOwnerManagerDependency,
+    owner_cookie: OwnerCookie = None,
+) -> JSONResponse:
+    """Commit an owner-scoped queued Transcript Submission Extraction Job.
+
+    Args:
+        payload: Validated normalized Transcript and optional Effective Market.
+        idempotency_key: Required caller-supplied owner-scoped replay identity.
+        store: Durable job store supplied by application lifespan ownership.
+        owner_manager: Cookie owner resolver supplied by application state.
+        owner_cookie: Optional existing HttpOnly anonymous owner cookie.
+
+    Returns:
+        An accepted queued-job projection with no-store polling headers and a refreshed
+        owner cookie.
+    """
+    owner = owner_manager.resolve_or_issue(owner_cookie)
+    return await _admit_job(
+        lambda: store.admit_transcript(
+            payload.transcript,
+            payload.market,
+            owner.digest,
+            idempotency_key,
+        ),
+        owner,
+        owner_manager,
+    )
+
+
+async def _admit_job(
+    admit: _Admission,
+    owner: ResolvedAnonymousOwner,
+    owner_manager: AnonymousOwnerManager,
+) -> JSONResponse:
+    """Commit one input-specific admission and project its common HTTP response."""
+    try:
+        job = await admit()
     except ExtractionJobCapacityExceededError:
         response = _capacity_response()
-        owner_manager.set_cookie(response, owner)
-        return response
     except ExtractionJobStoreUnavailableError:
         response = _unavailable_response()
-        owner_manager.set_cookie(response, owner)
-        return response
-
-    accepted = job_schemas.AcceptedSourceExtractionJob(
-        job_id=job.job_id,
-        status="queued",
-    )
-    response = JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content=accepted.model_dump(mode="json"),
-        headers={
-            **_POLL_HEADERS,
-            "Location": f"/api/extraction-jobs/{job.job_id}",
-        },
-    )
+    else:
+        accepted = job_schemas.AcceptedExtractionJob(
+            job_id=job.job_id,
+            status="queued",
+        )
+        response = JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=accepted.model_dump(mode="json"),
+            headers={
+                **_POLL_HEADERS,
+                "Location": f"/api/extraction-jobs/{job.job_id}",
+            },
+        )
     owner_manager.set_cookie(response, owner)
     return response
 
 
 @router.get(
     "/extraction-jobs/{job_id}",
-    response_model=job_schemas.SourceExtractionJobStatusResponse,
+    response_model=job_schemas.ExtractionJobStatusResponse,
     responses={
         status.HTTP_404_NOT_FOUND: {
             "model": extraction_schemas.ErrorResponse,
-            "description": "The Source Extraction job does not exist.",
+            "description": "The Extraction Job does not exist.",
         },
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "model": extraction_schemas.ErrorResponse,
-            "description": "Durable Source Extraction job storage is temporarily unavailable.",
+            "description": "Durable Extraction Job storage is temporarily unavailable.",
         },
     },
 )
-async def get_source_extraction_job(
+async def get_extraction_job(
     job_id: UUID,
     store: JobStoreDependency,
     owner_manager: AnonymousOwnerManagerDependency,
     owner_cookie: OwnerCookie = None,
 ) -> JSONResponse:
-    """Project a Source Extraction job only for its anonymous owner.
+    """Project an Extraction Job only for its anonymous owner.
 
     Args:
-        job_id: Opaque Source Extraction job identifier.
+        job_id: Opaque Extraction Job identifier.
         store: Durable job store supplied by application lifespan ownership.
         owner_manager: Cookie owner resolver supplied by application state.
         owner_cookie: Optional existing HttpOnly anonymous owner cookie.
@@ -173,34 +245,34 @@ async def get_source_extraction_job(
 
     if job is None:
         return _not_found_response()
-    if isinstance(job, QueuedSourceJob):
+    if isinstance(job, QueuedSourceJob | QueuedTranscriptJob):
         return _response(
-            job_schemas.QueuedSourceExtractionJob(
+            job_schemas.QueuedExtractionJob(
                 job_id=job.job_id,
                 status="queued",
             ),
             _POLL_HEADERS,
         )
-    if isinstance(job, RunningSourceJob):
+    if isinstance(job, RunningSourceJob | RunningTranscriptJob):
         return _response(
-            job_schemas.RunningSourceExtractionJob(
+            job_schemas.RunningExtractionJob(
                 job_id=job.job_id,
                 status="running",
             ),
             _POLL_HEADERS,
         )
-    if isinstance(job, SucceededSourceJob):
+    if isinstance(job, SucceededExtractionJob):
         return _response(
-            job_schemas.SucceededSourceExtractionJob(
+            job_schemas.SucceededExtractionJob(
                 job_id=job.job_id,
                 status="succeeded",
                 result=job.result,
             ),
             _NO_STORE_HEADERS,
         )
-    if isinstance(job, FailedSourceJob):
+    if isinstance(job, FailedExtractionJob):
         return _response(
-            job_schemas.FailedSourceExtractionJob(
+            job_schemas.FailedExtractionJob(
                 job_id=job.job_id,
                 status="failed",
                 error=extraction_schemas.ErrorDetail(
@@ -210,17 +282,18 @@ async def get_source_extraction_job(
             ),
             _NO_STORE_HEADERS,
         )
-    raise RuntimeError("Source Extraction job has an unsupported public state")
+    raise RuntimeError("Extraction Job has an unsupported public state")
 
 
 def _response(
-    body: job_schemas.SourceExtractionJobStatusResponse,
+    body: job_schemas.ExtractionJobStatusResponse,
     headers: dict[str, str],
 ) -> JSONResponse:
     """Serialize one validated public job projection with explicit cache headers.
 
     Args:
         body: Validated public job projection.
+        headers: Cache-control and polling headers for this lifecycle state.
 
     Returns:
         JSON response containing only the public job projection.

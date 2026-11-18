@@ -45,7 +45,7 @@ from reelio.extraction.coordination import (
     create_postgres_textify_coordination,
 )
 from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import RunningSourceJob, SucceededSourceJob
+from reelio.extraction.jobs import RunningSourceJob, SucceededExtractionJob
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.service import ExtractionPipeline
 from reelio.extraction.services.textify import (
@@ -1337,7 +1337,7 @@ async def test_reclaimed_source_job_resumes_textify_without_remote_cancellation(
         assert await resumed_worker.run_once() is True
         completed = await store.get_for_owner(job_id, owner_digest)
 
-        assert isinstance(completed, SucceededSourceJob)
+        assert isinstance(completed, SucceededExtractionJob)
         assert resumed_waits == [0, 0]
         assert server.inspection_statuses == ["processing", "finished"]
         assert server.request_paths == [

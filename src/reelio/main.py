@@ -14,10 +14,10 @@ from reelio.extraction.exceptions import (
     unhandled_error_handler,
 )
 from reelio.extraction.factory import create_production_extraction_pipeline
+from reelio.extraction.job_router import internal_router
 from reelio.extraction.job_router import router as extraction_job_router
 from reelio.extraction.job_store import create_production_extraction_job_store
 from reelio.extraction.jobs import ExtractionJobStore
-from reelio.extraction.router import internal_router
 from reelio.extraction.router import router as extraction_router
 from reelio.extraction.service import ExtractionPipelineProtocol
 from reelio.logging import configure_logging
@@ -92,8 +92,8 @@ def create_app(
         pipeline_factory: Optional asynchronous factory used to compose the
             lifespan-owned pipeline. The production factory is used when omitted.
         job_store_factory: Optional asynchronous factory used to compose the
-            lifespan-owned durable Source Extraction job store. The production factory
-            is used when omitted.
+            lifespan-owned durable Extraction Job store. The production factory is used
+            when omitted.
         anonymous_owner_manager: Optional owner-cookie manager used by extraction-job
             routes. The environment-configured production manager is used when omitted.
 

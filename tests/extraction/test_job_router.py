@@ -13,13 +13,17 @@ from reelio.extraction.anonymous_owner import (
     AnonymousOwnerConfig,
     AnonymousOwnerManager,
 )
-from reelio.extraction.job_router import router
+from reelio.extraction.job_router import internal_router, router
 from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import AdmittedSourceJob, ExtractionJobStoreUnavailableError
+from reelio.extraction.jobs import (
+    AdmittedExtractionJob,
+    ExtractionJobStoreUnavailableError,
+)
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.schemas import ExtractResponse
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+_SUBMITTED_TRANSCRIPT = "Dune: Part One (2021) was excellent."
 
 _OWNER_COOKIE_NAME = "reelio_anonymous_owner"
 _OWNER_SECRET = "router-owner-hmac-secret"
@@ -54,6 +58,7 @@ def _application(
     application.state.extraction_job_store = store
     application.state.anonymous_owner_manager = owner_manager or _owner_manager()
     application.include_router(router)
+    application.include_router(internal_router)
     return application
 
 
@@ -139,6 +144,32 @@ async def test_submission_commits_and_exposes_a_queued_job() -> None:
     assert observed.headers["Retry-After"] == "1"
 
 
+async def test_transcript_submission_commits_normalized_text_as_a_queued_job() -> None:
+    """Normalize Transcript input before storing its queued durable job."""
+    store = _RecordingStore()
+    application = _application(store)
+    transport = ASGITransport(app=application)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        admitted = await client.post(
+            "/api/internal/extractions",
+            json={"transcript": f"  {_SUBMITTED_TRANSCRIPT}\t", "market": "JP"},
+            headers=_headers(),
+        )
+
+    assert admitted.status_code == 202
+    assert admitted.json() == {
+        "job_id": "00000000-0000-4000-8000-000000000001",
+        "status": "queued",
+    }
+    assert (
+        admitted.headers["Location"] == "/api/extraction-jobs/00000000-0000-4000-8000-000000000001"
+    )
+    assert admitted.headers["Cache-Control"] == "no-store"
+    assert admitted.headers["Retry-After"] == "1"
+    assert store.transcript_admissions == [(_SUBMITTED_TRANSCRIPT, SpotifyMarket("JP"))]
+
+
 async def test_submission_returns_capacity_response_and_retries_rejected_key() -> None:
     """Return safe capacity guidance without consuming the rejected idempotency key."""
     idempotency_keys = tuple(
@@ -166,7 +197,7 @@ async def test_submission_returns_capacity_response_and_retries_rejected_key() -
             json={"url": _SUBMITTED_URL},
             headers=_headers(idempotency_keys[10]),
         )
-        running = await store.claim_next_source()
+        running = await store.claim_next()
         assert running is not None
         await store.complete_success(running.job_id, running.lease_token, _response())
         retried = await client.post(
@@ -204,7 +235,7 @@ async def test_status_projects_only_queued_running_and_succeeded_fields() -> Non
             headers=_headers(),
         )
         queued_response = await client.get(f"/api/extraction-jobs/{job_id}")
-        running = await store.claim_next_source()
+        running = await store.claim_next()
         assert running is not None
         running_response = await client.get(f"/api/extraction-jobs/{job_id}")
         await store.complete_success(job_id, running.lease_token, _response())
@@ -249,7 +280,7 @@ async def test_status_projects_terminal_safe_failure_without_retry_metadata() ->
             json={"url": _SUBMITTED_URL},
             headers=_headers(),
         )
-        running = await store.claim_next_source()
+        running = await store.claim_next()
         assert running is not None
         await store.complete_failure(
             job_id,
@@ -305,7 +336,7 @@ async def test_expired_missing_and_unauthorized_jobs_share_one_not_found_respons
             json={"url": _SUBMITTED_URL},
             headers=_headers(),
         )
-        running = await store.claim_next_source()
+        running = await store.claim_next()
         assert running is not None
         await store.complete_success(job_id, running.lease_token, _response())
         now += timedelta(days=7)
@@ -373,9 +404,10 @@ class _RecordingStore:
     """Record ownership inputs received through the public admission route."""
 
     def __init__(self) -> None:
-        """Initialize an empty admission recording."""
+        """Initialize empty Source and Transcript admission recordings."""
         self.owner_digests: list[bytes] = []
         self.idempotency_keys: list[UUID] = []
+        self.transcript_admissions: list[tuple[str, SpotifyMarket | None]] = []
 
     async def admit_source(
         self,
@@ -383,12 +415,25 @@ class _RecordingStore:
         market: SpotifyMarket | None,
         owner_digest: bytes,
         idempotency_key: UUID,
-    ) -> AdmittedSourceJob:
+    ) -> AdmittedExtractionJob:
         """Record one admission and return its committed identity."""
         del source_url, market
         self.owner_digests.append(owner_digest)
         self.idempotency_keys.append(idempotency_key)
-        return AdmittedSourceJob(job_id=UUID("00000000-0000-4000-8000-000000000001"))
+        return AdmittedExtractionJob(job_id=UUID("00000000-0000-4000-8000-000000000001"))
+
+    async def admit_transcript(
+        self,
+        transcript: str,
+        market: SpotifyMarket | None,
+        owner_digest: bytes,
+        idempotency_key: UUID,
+    ) -> AdmittedExtractionJob:
+        """Record one Transcript admission and return its committed identity."""
+        self.transcript_admissions.append((transcript, market))
+        self.owner_digests.append(owner_digest)
+        self.idempotency_keys.append(idempotency_key)
+        return AdmittedExtractionJob(job_id=UUID("00000000-0000-4000-8000-000000000001"))
 
 
 async def test_submission_requires_a_uuid_idempotency_header() -> None:
@@ -406,6 +451,34 @@ async def test_submission_requires_a_uuid_idempotency_header() -> None:
 
     assert missing.status_code == 422
     assert malformed.status_code == 422
+
+
+async def test_transcript_submission_validates_before_store_admission() -> None:
+    """Reject malformed text and idempotency headers without committing work."""
+    store = _RecordingStore()
+    application = _application(store)
+    transport = ASGITransport(app=application)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        malformed_text = await client.post(
+            "/api/internal/extractions",
+            json={"transcript": " \t"},
+            headers=_headers(),
+        )
+        missing_key = await client.post(
+            "/api/internal/extractions",
+            json={"transcript": _SUBMITTED_TRANSCRIPT},
+        )
+        malformed_key = await client.post(
+            "/api/internal/extractions",
+            json={"transcript": _SUBMITTED_TRANSCRIPT},
+            headers={"Idempotency-Key": "not-a-uuid"},
+        )
+
+    assert malformed_text.status_code == 422
+    assert missing_key.status_code == 422
+    assert malformed_key.status_code == 422
+    assert store.transcript_admissions == []
 
 
 async def test_admission_issues_an_httponly_owner_cookie_and_passes_only_its_digest() -> None:

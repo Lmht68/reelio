@@ -1,54 +1,55 @@
-"""Public HTTP schemas for durable Source Extraction jobs."""
+"""Public HTTP schemas for durable Extraction Jobs."""
 
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from reelio.extraction.schemas import ErrorDetail, ExtractResponse
+from reelio.extraction.schemas import (
+    ErrorDetail,
+    ExtractResponse,
+    TranscriptExtractResponse,
+)
 
 
-class AcceptedSourceExtractionJob(BaseModel):
-    """Represent a newly committed Source Extraction job admission."""
-
-    job_id: UUID
-    status: Literal["queued"]
-
-
-class QueuedSourceExtractionJob(BaseModel):
-    """Represent a Source Extraction job waiting for one worker claim."""
+class AcceptedExtractionJob(BaseModel):
+    """Represent a newly committed Extraction Job admission."""
 
     job_id: UUID
     status: Literal["queued"]
 
 
-class RunningSourceExtractionJob(BaseModel):
-    """Represent a Source Extraction job being processed by one worker."""
+class QueuedExtractionJob(BaseModel):
+    """Represent an Extraction Job waiting for one worker claim."""
+
+    job_id: UUID
+    status: Literal["queued"]
+
+
+class RunningExtractionJob(BaseModel):
+    """Represent an Extraction Job being processed by one worker."""
 
     job_id: UUID
     status: Literal["running"]
 
 
-class SucceededSourceExtractionJob(BaseModel):
-    """Represent one Source Extraction job with its unchanged public result."""
+class SucceededExtractionJob(BaseModel):
+    """Represent one Extraction Job with its unchanged public result."""
 
     job_id: UUID
     status: Literal["succeeded"]
-    result: ExtractResponse
+    result: ExtractResponse | TranscriptExtractResponse
 
 
-class FailedSourceExtractionJob(BaseModel):
-    """Represent one terminal Source Extraction job failure safely."""
+class FailedExtractionJob(BaseModel):
+    """Represent one terminal Extraction Job failure safely."""
 
     job_id: UUID
     status: Literal["failed"]
     error: ErrorDetail
 
 
-type SourceExtractionJobStatusResponse = Annotated[
-    QueuedSourceExtractionJob
-    | RunningSourceExtractionJob
-    | SucceededSourceExtractionJob
-    | FailedSourceExtractionJob,
+type ExtractionJobStatusResponse = Annotated[
+    QueuedExtractionJob | RunningExtractionJob | SucceededExtractionJob | FailedExtractionJob,
     Field(discriminator="status"),
 ]

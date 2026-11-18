@@ -1,4 +1,4 @@
-"""Bounded execution for claimed Source Extraction jobs."""
+"""Bounded execution for claimed Extraction Jobs."""
 
 import asyncio
 import logging
@@ -17,20 +17,26 @@ from reelio.extraction.exceptions import (
 from reelio.extraction.jobs import (
     ExtractionJobStateError,
     ExtractionJobStore,
+    RunningExtractionJob,
     RunningSourceJob,
+    RunningTranscriptJob,
 )
-from reelio.extraction.response_mapper import map_extraction_response
+from reelio.extraction.response_mapper import (
+    map_extraction_response,
+    map_transcript_extraction_response,
+)
+from reelio.extraction.schemas import ExtractResponse, TranscriptExtractResponse
 from reelio.extraction.service import ExtractionPipelineProtocol
 
 logger = logging.getLogger(__name__)
 
 _RETRY_BASE_DELAY_SECONDS = 1.0
 _RETRY_MAX_DELAY_SECONDS = 30.0
-_MAX_SOURCE_ATTEMPTS = 3
+_MAX_EXTRACTION_ATTEMPTS = 3
 
 
 class _AttemptOutcome(Enum):
-    """Represent the durable result of one claimed Source attempt."""
+    """Represent the durable result of one claimed Extraction Job attempt."""
 
     SUCCEEDED = auto()
     RETRIED = auto()
@@ -39,7 +45,7 @@ class _AttemptOutcome(Enum):
 
 
 class ExtractionJobWorker:
-    """Execute Source Extraction jobs with bounded slots and renewable attempts."""
+    """Execute Extraction Jobs with bounded slots and renewable attempts."""
 
     def __init__(
         self,
@@ -82,20 +88,20 @@ class ExtractionJobWorker:
         self._active_attempt_tasks: set[asyncio.Task[object]] = set()
 
     async def run_once(self) -> bool:
-        """Claim, execute, map, and commit one eligible Source Extraction job.
+        """Claim, execute, map, and commit one eligible Extraction Job.
 
         Returns:
             True only after one mapped successful response is committed, otherwise False
-            when no eligible Source job remains or the attempt loses its lease.
+            when no eligible Extraction Job remains or the attempt loses its lease.
         """
         async with self._run_lock:
             return await self._run_next()
 
     async def run_until_idle(self) -> int:
-        """Process eligible Source jobs in bounded shared-pipeline slots until none remain.
+        """Process eligible Extraction Jobs in bounded shared-pipeline slots until none remain.
 
         Returns:
-            The number of Source jobs whose successful responses were committed.
+            The number of Extraction Jobs whose successful responses were committed.
         """
         async with self._run_lock:
             completed_job_counts = await asyncio.gather(
@@ -126,7 +132,6 @@ class ExtractionJobWorker:
             if not self._shutdown_requested:
                 await idle_sleep(poll_interval_seconds)
 
-
     async def shutdown(self) -> None:
         """Stop future claims and gracefully requeue every still-owned attempt."""
         async with self._shutdown_lock:
@@ -147,17 +152,17 @@ class ExtractionJobWorker:
         return completed_job_count
 
     async def _run_next(self) -> bool:
-        """Claim and execute one tracked Source Extraction attempt."""
+        """Claim and execute one tracked Extraction Job attempt."""
         async with self._claim_gate:
             if self._shutdown_requested:
                 return False
-            job = await self._store.claim_next_source()
+            job = await self._store.claim_next()
             if job is None:
                 return False
 
             attempt_task = asyncio.current_task()
             if attempt_task is None:
-                raise RuntimeError("Source Extraction attempts must run in an asyncio task")
+                raise RuntimeError("Extraction Job attempts must run in an asyncio task")
             self._active_attempt_tasks.add(attempt_task)
 
         try:
@@ -165,15 +170,15 @@ class ExtractionJobWorker:
             return outcome is _AttemptOutcome.SUCCEEDED
         except asyncio.CancelledError:
             if self._shutdown_requested:
-                await self._store.requeue_source_attempt(job.job_id, job.lease_token)
+                await self._store.requeue_attempt(job.job_id, job.lease_token)
                 return False
             raise
         finally:
             self._active_attempt_tasks.discard(attempt_task)
 
-    async def _run_claimed_attempt(self, job: RunningSourceJob) -> _AttemptOutcome:
+    async def _run_claimed_attempt(self, job: RunningExtractionJob) -> _AttemptOutcome:
         """Execute one owned attempt beside its lease heartbeat."""
-        pipeline_task = asyncio.create_task(self._pipeline.run(job.source_url, job.market))
+        pipeline_task = asyncio.create_task(self._run_pipeline_job(job))
         heartbeat_task = asyncio.create_task(self._heartbeat(job, pipeline_task))
         try:
             completed_tasks, _ = await asyncio.wait(
@@ -187,15 +192,14 @@ class ExtractionJobWorker:
                 return _AttemptOutcome.LEASE_LOST
 
             try:
-                pipeline_result = await pipeline_task
-                response = map_extraction_response(pipeline_result)
+                response = await pipeline_task
             except ExtractionError as exc:
                 return await self._handle_extraction_failure(job, exc)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.error(
-                    "Source Extraction attempt failed unexpectedly",
+                    "Extraction Job attempt failed unexpectedly",
                     extra={"stage": "job_worker", "reason": "unexpected_failure"},
                 )
                 return await self._complete_failure(
@@ -218,15 +222,28 @@ class ExtractionJobWorker:
             return _AttemptOutcome.LEASE_LOST
         return _AttemptOutcome.SUCCEEDED
 
+    async def _run_pipeline_job(
+        self,
+        job: RunningExtractionJob,
+    ) -> ExtractResponse | TranscriptExtractResponse:
+        """Dispatch one running input variant to its matching pipeline method."""
+        if isinstance(job, RunningSourceJob):
+            return map_extraction_response(await self._pipeline.run(job.source_url, job.market))
+        if isinstance(job, RunningTranscriptJob):
+            return map_transcript_extraction_response(
+                await self._pipeline.run_transcript(job.transcript, job.market)
+            )
+        raise ExtractionJobStateError("Unsupported active Extraction Job input")
+
     async def _handle_extraction_failure(
         self,
-        job: RunningSourceJob,
+        job: RunningExtractionJob,
         error: ExtractionError,
     ) -> _AttemptOutcome:
         """Commit, or durably reschedule, one safe classified pipeline failure."""
-        if error.retryable and job.attempt_count < _MAX_SOURCE_ATTEMPTS:
+        if error.retryable and job.attempt_count < _MAX_EXTRACTION_ATTEMPTS:
             retry_delay = timedelta(seconds=self._retry_delay_seconds(job.attempt_count))
-            if await self._store.retry_source_attempt(
+            if await self._store.retry_attempt(
                 job.job_id,
                 job.lease_token,
                 retry_delay,
@@ -237,7 +254,7 @@ class ExtractionJobWorker:
 
     async def _complete_failure(
         self,
-        job: RunningSourceJob,
+        job: RunningExtractionJob,
         error_code: str,
         error_message: str,
     ) -> _AttemptOutcome:
@@ -267,7 +284,7 @@ class ExtractionJobWorker:
 
     async def _heartbeat(
         self,
-        job: RunningSourceJob,
+        job: RunningExtractionJob,
         pipeline_task: asyncio.Task[object],
     ) -> bool:
         """Renew one attempt until it completes or its durable ownership is lost."""
@@ -275,6 +292,6 @@ class ExtractionJobWorker:
             await self._sleep(self._heartbeat_interval_seconds)
             if pipeline_task.done():
                 return True
-            if not await self._store.renew_source_attempt(job.job_id, job.lease_token):
+            if not await self._store.renew_attempt(job.job_id, job.lease_token):
                 return False
         return True

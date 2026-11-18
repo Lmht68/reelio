@@ -251,8 +251,12 @@ def test_compose_renders_local_deployment_contract() -> None:
     assert set(worker_networks) == {"default", "reelio-textify"}
     assert not worker.get("ports")
     worker_healthcheck = _healthcheck(worker)
-    assert worker_healthcheck["test"][0:2] == ["CMD", "python"]
-    assert any("reelio-worker" in argument for argument in worker_healthcheck["test"])
+    worker_healthcheck_test = worker_healthcheck["test"]
+    assert isinstance(worker_healthcheck_test, list)
+    assert all(isinstance(argument, str) for argument in worker_healthcheck_test)
+    worker_healthcheck_command = cast(list[str], worker_healthcheck_test)
+    assert worker_healthcheck_command[0:2] == ["CMD", "python"]
+    assert any("reelio-worker" in argument for argument in worker_healthcheck_command)
 
     assert (
         postgres["image"]
