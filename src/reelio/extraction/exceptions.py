@@ -244,5 +244,13 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
     Returns:
         JSONResponse: Generic internal-error body with HTTP status 500.
     """
-    logger.exception("unhandled error", extra={"path": request.url.path})
+    del exc
+    logger.error(
+        "Unhandled request failed unexpectedly",
+        extra={
+            "path": request.url.path,
+            "stage": "http_handler",
+            "reason": "unexpected_exception",
+        },
+    )
     return extraction_failure_response(INTERNAL_ERROR_CODE, INTERNAL_ERROR_MESSAGE)

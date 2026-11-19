@@ -20,32 +20,18 @@ Requirements:
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- A reachable Textify service
 - Dedicated PostgreSQL 17 for durable Extraction Jobs and active Textify coordination
 - An optional Redis-compatible cache for successful results and Mention interpretation reuse
-- An OpenAI or DeepSeek API key
-- A TMDB v4 read access token
-- Spotify Client Credentials
-- An Open Library contact email for book lookups
 
 ```bash
 uv sync
 cp .env.example .env
 ```
 
-Configure `.env` with the selected LLM provider and catalog credentials.
+### API
 
-```dotenv
-REELIO_LLM_PROVIDER=openai
-REELIO_OPENAI_API_KEY=replace-with-your-key
-REELIO_TMDB_API_KEY=replace-with-your-token
-REELIO_SPOTIFY_CLIENT_ID=replace-with-your-client-id
-REELIO_SPOTIFY_CLIENT_SECRET=replace-with-your-client-secret
-REELIO_OPEN_LIBRARY_CONTACT_EMAIL=you@example.com
-```
-
-Use `REELIO_LLM_PROVIDER=deepseek` with `REELIO_DEEPSEEK_API_KEY` to select DeepSeek.
-See [`.env.example`](.env.example) for the exact anonymous-owner HMAC, Textify origin, admission and transport retry budgets, result and coordination retention, PostgreSQL coordination, cache, LLM, and catalog settings.
+The API needs the PostgreSQL database URL, anonymous-owner HMAC secret, and shared active-job cap.
+It does not need Textify, cache, LLM, or catalog-provider credentials.
 
 ```bash
 uv run uvicorn reelio.main:app --reload
@@ -54,10 +40,24 @@ uv run uvicorn reelio.main:app --reload
 The local API is available at `http://127.0.0.1:8000`.
 OpenAPI documentation is available at `http://127.0.0.1:8000/docs` outside production.
 
+### Worker
+
+The worker needs the same database and active-job-cap settings plus the worker-only cache, Textify, LLM, and catalog-provider settings from [`.env.example`](.env.example).
+Configure the selected LLM provider and its API key, TMDB, Spotify, Open Library, and a reachable Textify service before starting it.
+`REELIO_COORDINATION_RETENTION_SECONDS` controls Textify coordination retention separately from terminal Extraction Job retention.
+Terminal Extraction Job results or errors remain for a fixed seven days, and each job permits exactly three attempts.
+
+```bash
+uv run reelio-worker
+```
+
 ## Compose deployment
 
 The local Compose deployment requires Docker Engine, Docker Compose 2.20 or newer, a configured ignored `.env`, worker provider credentials, and outbound public-network access.
 Captionless transcription also requires the NVIDIA driver and NVIDIA Container Toolkit required by Textify's GPU worker.
+
+The external private-beta gate is a deployment prerequisite outside Reelio.
+No Reelio environment variable provisions that gate.
 
 Copy the template without modifying the ignored real `.env` in version control:
 
@@ -131,6 +131,9 @@ docker compose down
 ```
 
 Do not add `--volumes` during normal shutdown or rollback because it destroys named data volumes.
+
+On `SIGINT` or `SIGTERM`, the worker stops claiming work, cancels active attempts, and requeues its owned jobs.
+If a process ends before that graceful path completes, another worker can reclaim the work when its lease expires.
 Stop Textify's worker before its remaining services according to Textify's documented shutdown procedure.
 
 For a clean release-level rollback, select a previously retained `REELIO_IMAGE_TAG` and its matching Compose release, then run:
@@ -157,9 +160,9 @@ GET /health
 ### Durable Extraction Jobs
 
 `POST /api/extraction-jobs` is the recommended API for new callers.
-It durably admits one Source Extraction Job and returns `202 Accepted` with a `Location` header for its status resource.
-Supply an `Idempotency-Key` UUID on each admission.
-The API issues an anonymous HttpOnly owner cookie, which the caller must retain when polling the returned location.
+It admits one Source Extraction Job and returns `202 Accepted`, a `Location` header for its status resource, and an anonymous HttpOnly owner cookie.
+Supply an `Idempotency-Key` UUID for each owner-scoped admission and retain the owner cookie when polling the returned location.
+Admission and status responses use `Cache-Control: no-store`.
 
 ```bash
 curl -c reelio-owner.cookie \
@@ -172,9 +175,12 @@ curl -b reelio-owner.cookie \
   http://127.0.0.1:8000/api/extraction-jobs/<job_id>
 ```
 
-Poll a queued or running job after its `Retry-After: 1` response header.
-The status resource returns `queued`, `running`, `succeeded` with the extraction result, or `failed` with the stable error payload.
-Admission and status responses are `Cache-Control: no-store`.
+Queued and running projections include `Retry-After: 1`.
+The status resource returns `queued`, `running`, `succeeded` with the complete Extraction result, or `failed` with a stable public error payload.
+Expired and unauthorized jobs return the same `404 extraction_job_not_found` response.
+Admission capacity and durable-store failures return `503 extraction_capacity_exceeded` or `503 extraction_unavailable` with `Retry-After: 2`.
+When a job becomes terminal, Reelio atomically removes its raw Source URL or Transcript input before retaining the public result or error.
+The API provides no list, cancellation, manual-retry, webhook, SSE, or streaming endpoint for Extraction Jobs.
 
 ### Synchronous compatibility extraction
 
@@ -186,8 +192,10 @@ curl -X POST http://127.0.0.1:8000/api/extractions \
 
 `POST /api/extractions` is a deprecated temporary compatibility endpoint for existing synchronous callers.
 It accepts a public video `url` and an optional two-letter Spotify `market`, such as `US` or `JP`.
-The endpoint privately admits one durable Source Extraction Job, waits for a worker-completed terminal result, and returns the established synchronous response without a job identifier or owner cookie.
+The endpoint privately admits one durable Source Extraction Job and waits for its worker-completed terminal result without canceling that work when the caller disconnects.
+It returns the established synchronous response without a job identifier or owner cookie.
 New callers should use the durable Extraction Job workflow above.
+Remove this endpoint only after known callers migrate.
 
 The response contains:
 
@@ -235,14 +243,12 @@ Failures use a stable response shape:
 }
 ```
 
-Admission capacity or durable-store outages return `503` with `extraction_capacity_exceeded` or `extraction_unavailable` and `Retry-After: 2`.
-A terminal Source-and-Transcript availability failure returns `503` with `transcription_unavailable` and `Retry-After: 2`.
 
 ### Direct Transcript Submission
 
 `POST /api/internal/extractions` is available only in local and staging environments.
-It accepts directly submitted normalized Transcript text and the optional `market`.
-Its response has `transcript.method` set to `text_submission`, omits `source`, and otherwise returns the same market, statistics, and grouped results contract.
+It accepts directly submitted normalized Transcript text and an optional `market`, then returns `202 Accepted` with the same `Location`, owner-cookie, idempotency, and polling contract as Source admission.
+Its `succeeded` result has `transcript.method` set to `text_submission`, omits `source`, and otherwise preserves the market, statistics, and grouped results contract.
 Direct Transcript Submission bypasses Textify.
 
 ## Shared-cache operations

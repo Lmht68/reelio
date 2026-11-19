@@ -1,5 +1,7 @@
 """Application composition and documentation lifecycle tests."""
 
+import io
+import logging
 from uuid import UUID
 
 import pytest
@@ -133,3 +135,41 @@ async def test_production_lifespan_delegates_to_the_job_store_factory(
     assert not hasattr(application.state, "extraction_pipeline")
     assert not hasattr(application.state, "extraction_job_store")
     assert store.close_calls == 1
+
+
+async def test_unhandled_error_response_and_log_exclude_private_exception_text() -> None:
+    """Return the generic error without rendering an unexpected exception's text."""
+    private_exception_text = "credential-and-provider-sentinel"
+    store = _FakeJobStore()
+
+    async def job_store_factory() -> _FakeJobStore:
+        """Return the deterministic lifespan store."""
+        return store
+
+    application = create_app(job_store_factory=job_store_factory)
+
+    @application.get("/unhandled-error-regression")
+    async def raise_unexpected_error() -> None:
+        raise RuntimeError(private_exception_text)
+
+    rendered_records = io.StringIO()
+    reelio_handler = logging.getLogger("reelio").handlers[0]
+    assert isinstance(reelio_handler, logging.StreamHandler)
+    previous_stream = reelio_handler.setStream(rendered_records)
+    try:
+        async with application.router.lifespan_context(application):
+            transport = ASGITransport(app=application, raise_app_exceptions=False)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.get("/unhandled-error-regression")
+    finally:
+        reelio_handler.setStream(previous_stream)
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": {
+            "code": "internal_error",
+            "message": "An unexpected error occurred.",
+        }
+    }
+    assert private_exception_text not in response.text
+    assert private_exception_text not in rendered_records.getvalue()
