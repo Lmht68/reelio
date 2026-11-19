@@ -56,7 +56,7 @@ OpenAPI documentation is available at `http://127.0.0.1:8000/docs` outside produ
 
 ## Compose deployment
 
-The local Compose deployment requires Docker Engine, Docker Compose 2.20 or newer, a configured ignored `.env`, provider credentials, and outbound public-network access.
+The local Compose deployment requires Docker Engine, Docker Compose 2.20 or newer, a configured ignored `.env`, worker provider credentials, and outbound public-network access.
 Captionless transcription also requires the NVIDIA driver and NVIDIA Container Toolkit required by Textify's GPU worker.
 
 Copy the template without modifying the ignored real `.env` in version control:
@@ -70,9 +70,11 @@ Compose also requires nonblank values for `REELIO_ANONYMOUS_OWNER_HMAC_SECRET`, 
 Every real secret in `.env.example` is blank.
 Set only the selected provider's key: `REELIO_OPENAI_API_KEY` for `REELIO_LLM_PROVIDER=openai`, or `REELIO_DEEPSEEK_API_KEY` for `REELIO_LLM_PROVIDER=deepseek`.
 
-Compose fixes `REELIO_CACHE_REDIS_URL` to `redis://redis:6379/0` and defaults `REELIO_TEXTIFY_ORIGIN` to `http://textify:8182`.
-Compose runs one API process and one `reelio-worker` process from the same image.
-The worker continuously claims PostgreSQL-backed Extraction Jobs with configurable concurrency and polling intervals.
+`migrate` completes after PostgreSQL is healthy, and both runtime roles wait for that successful migration.
+The API inherits the image's one-process Uvicorn command and receives database, application, admission-cap, and anonymous-owner digest authority only.
+It joins only the default network and has no provider, cache, coordination, or Textify credentials.
+The single `reelio-worker` process receives coordination, cache, Textify, LLM, and catalog-provider settings and is the only Reelio role attached to `reelio-textify`.
+Compose fixes the worker cache URL to `redis://redis:6379/0` and defaults its Textify origin to `http://textify:8182`.
 
 Source execution outside containers must instead use host-reachable endpoints, such as `http://127.0.0.1:8182` for Textify and a loopback Redis URL when caching is enabled.
 
@@ -94,14 +96,14 @@ docker compose ps -a
 curl --fail http://127.0.0.1:8181/health
 ```
 
-The API publishes only `127.0.0.1:${REELIO_API_HOST_PORT:-8181}`.
-PostgreSQL and Redis have no host ports.
-PostgreSQL persists coordination data in the `reelio-postgres-data` named volume.
-Redis is disposable, limits cache data to 512 MiB with LFU eviction, and disables RDB and AOF persistence.
+The API is the only service that publishes a port: `127.0.0.1:${REELIO_API_HOST_PORT:-8181}`.
+PostgreSQL owns durable Extraction Job queue and result state in the `reelio-postgres-data` named volume.
+Redis is optional and disposable cache capacity, with no startup gate, volume, RDB persistence, or AOF persistence.
+It limits cache data to 512 MiB with LFU eviction.
 
 Textify's `/health` is strict full-topology readiness.
-Reelio startup and `/health` do not call Textify's health endpoint.
-When strict Textify readiness is intentionally unnecessary, request Textify's `/openapi.json` only to check its process and cross-network connectivity.
+Reelio API startup and `/health` do not call Textify's health endpoint.
+When strict Textify readiness is intentionally unnecessary, request Textify's `/openapi.json` from the worker to check its process and private network connectivity.
 
 ### Live deployment verification
 
@@ -117,7 +119,7 @@ export REELIO_LIVE_TEXTIFY_PROJECT_DIRECTORY=/path/to/textify/backend
 uv run --locked pytest -m live tests/test_live_compose.py
 ```
 
-The harness checks the deployed topology, one unchanged public extraction contract, exact-URL cache reuse while Textify API is stopped, and PostgreSQL-backed resumption after a Reelio API restart.
+The harness checks the deployed topology, worker-to-Textify private connectivity, one unchanged public extraction contract, exact-URL cache reuse while Textify API is stopped, and PostgreSQL-backed resumption after a Reelio API restart.
 If the restart source finishes before the API restart, use a longer fresh captionless source instead of treating a completed cache hit as resumption.
 
 ### Shutdown and rollback

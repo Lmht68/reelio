@@ -257,12 +257,13 @@ async def _extract(source_url: str) -> tuple[ExtractResponse, dict[str, object]]
 
 
 async def _assert_deployment_topology() -> None:
-    """Assert deployed health gates and private API-to-Textify reachability."""
+    """Assert deployed health gates and private worker-to-Textify reachability."""
     service_records = await asyncio.to_thread(_compose_service_records)
-    assert set(service_records) == {"api", "migrate", "postgres", "redis"}
+    assert set(service_records) == {"api", "migrate", "postgres", "redis", "worker"}
     _assert_service_state(service_records["api"], "running", "healthy")
     _assert_service_state(service_records["postgres"], "running", "healthy")
     _assert_service_state(service_records["redis"], "running", "healthy")
+    _assert_service_state(service_records["worker"], "running", "healthy")
     _assert_service_state(service_records["migrate"], "exited")
     assert service_records["migrate"]["ExitCode"] in {0, "0"}
 
@@ -273,7 +274,7 @@ async def _assert_deployment_topology() -> None:
         _reelio_compose,
         "exec",
         "-T",
-        "api",
+        "worker",
         "python",
         "-c",
         (
@@ -282,7 +283,7 @@ async def _assert_deployment_topology() -> None:
             "sys.exit(0 if response.status == 200 else 1)"
         ),
     )
-    _require_compose_success(connectivity_check, "Checking Reelio-to-Textify connectivity")
+    _require_compose_success(connectivity_check, "Checking worker-to-Textify connectivity")
 
 
 async def _wait_for_restart_window(

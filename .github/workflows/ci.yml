@@ -129,3 +129,96 @@ jobs:
             'test "$(id -u)" = 10001 && test -r /app/alembic.ini && \
             test -r /app/migrations/env.py && \
             test -r /app/migrations/versions/0002_index_textify_coordination_expiration.py'
+          docker run --rm --network host --env REELIO_TEST_DATABASE_URL reelio:ci python -c '
+          import asyncio
+          import os
+
+          import asyncpg
+
+          async def create_database() -> None:
+              database_url = os.environ["REELIO_TEST_DATABASE_URL"].replace(
+                  "postgresql+asyncpg://", "postgresql://", 1
+              )
+              connection = await asyncpg.connect(database_url)
+              try:
+                  await connection.execute("CREATE DATABASE reelio_image_smoke")
+              finally:
+                  await connection.close()
+
+          asyncio.run(create_database())
+          '
+          image_smoke_database_url=postgresql+asyncpg://reelio:reelio@127.0.0.1:5432/reelio_image_smoke
+          docker run --rm --network host \
+            --env REELIO_COORDINATION_DATABASE_URL="$image_smoke_database_url" \
+            reelio:ci alembic upgrade head
+
+          image_smoke_suffix="$(date +%s)-$$"
+          api_container="reelio-image-smoke-api-$image_smoke_suffix"
+          worker_container="reelio-image-smoke-worker-$image_smoke_suffix"
+          cleanup() {
+            docker container rm --force "$api_container" "$worker_container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run --detach --name "$api_container" --network host \
+            --env REELIO_COORDINATION_DATABASE_URL="$image_smoke_database_url" \
+            --env REELIO_ANONYMOUS_OWNER_HMAC_SECRET=ci-anonymous-owner-hmac \
+            reelio:ci
+          docker inspect "$api_container" | python -c '
+          import json
+          import sys
+
+          environment = json.load(sys.stdin)[0]["Config"]["Env"]
+          reelio_environment = {
+              variable.split("=", maxsplit=1)[0]
+              for variable in environment
+              if variable.startswith("REELIO_")
+          }
+          assert reelio_environment == {
+              "REELIO_ANONYMOUS_OWNER_HMAC_SECRET",
+              "REELIO_COORDINATION_DATABASE_URL",
+          }
+          '
+          api_health_status=starting
+          for _ in $(seq 1 45); do
+            api_health_status="$(docker inspect --format '{{.State.Health.Status}}' "$api_container")"
+            if [ "$api_health_status" = healthy ]; then
+              break
+            fi
+            test "$api_health_status" != unhealthy
+            sleep 1
+          done
+          test "$api_health_status" = healthy
+          test "$(curl --fail --silent --show-error http://127.0.0.1:8181/health)" = '{"status":"ok"}'
+
+          docker run --detach --name "$worker_container" --network host --no-healthcheck \
+            --env REELIO_COORDINATION_DATABASE_URL="$image_smoke_database_url" \
+            --env REELIO_ENVIRONMENT=local \
+            --env REELIO_LOG_LEVEL=INFO \
+            --env REELIO_EXTRACTION_ACTIVE_JOB_CAP=10 \
+            --env REELIO_EXTRACTION_WORKER_CONCURRENCY=2 \
+            --env REELIO_EXTRACTION_LEASE_LIFETIME_SECONDS=60 \
+            --env REELIO_EXTRACTION_HEARTBEAT_INTERVAL_SECONDS=15 \
+            --env REELIO_EXTRACTION_WORKER_POLL_INTERVAL_SECONDS=1 \
+            --env REELIO_COORDINATION_HMAC_SECRET=ci-coordination-hmac \
+            --env REELIO_COORDINATION_RETENTION_SECONDS=86400 \
+            --env REELIO_CACHE_ENABLED=true \
+            --env REELIO_CACHE_REDIS_URL=redis://127.0.0.1:6379/15 \
+            --env REELIO_CACHE_KEY_SECRET=ci-cache-key \
+            --env REELIO_TEXTIFY_ORIGIN=http://127.0.0.1:8182 \
+            --env REELIO_LLM_PROVIDER=deepseek \
+            --env REELIO_DEEPSEEK_API_KEY=ci-deepseek-api-key \
+            --env REELIO_TMDB_API_KEY=ci-tmdb-api-key \
+            --env REELIO_SPOTIFY_CLIENT_ID=ci-spotify-client-id \
+            --env REELIO_SPOTIFY_CLIENT_SECRET=ci-spotify-client-secret \
+            --env REELIO_OPEN_LIBRARY_CONTACT_EMAIL=ci@example.invalid \
+            reelio:ci reelio-worker
+          sleep 5
+          test "$(docker inspect --format '{{.State.Running}}' "$worker_container")" = true
+          docker inspect "$worker_container" | python -c '
+          import json
+          import sys
+
+          config = json.load(sys.stdin)[0]["Config"]
+          assert config["Cmd"] == ["reelio-worker"]
+          '

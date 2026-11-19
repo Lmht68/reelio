@@ -5,9 +5,8 @@ x-reelio-image: &reelio-image
     context: .
   image: "reelio:${REELIO_IMAGE_TAG:-local}"
 
-x-coordination-environment: &coordination-environment
-  REELIO_COORDINATION_DATABASE_URL: "postgresql+asyncpg://${REELIO_POSTGRES_USER:?REELIO_POSTGRES_USER must be set}:${REELIO_POSTGRES_PASSWORD:?REELIO_POSTGRES_PASSWORD must be set}@postgres:5432/${REELIO_POSTGRES_DB:?REELIO_POSTGRES_DB must be set}"
-  REELIO_COORDINATION_HMAC_SECRET: "${REELIO_COORDINATION_HMAC_SECRET:?REELIO_COORDINATION_HMAC_SECRET must be set}"
+x-coordination-database-url: &coordination-database-url "postgresql+asyncpg://${REELIO_POSTGRES_USER:?REELIO_POSTGRES_USER must be set}:${REELIO_POSTGRES_PASSWORD:?REELIO_POSTGRES_PASSWORD must be set}@postgres:5432/${REELIO_POSTGRES_DB:?REELIO_POSTGRES_DB must be set}"
+
 
 services:
   postgres:
@@ -25,8 +24,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    ports:
-      - "127.0.0.1:5434:5432"
 
   redis:
     image: redis:7.4.11-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
@@ -49,14 +46,13 @@ services:
       timeout: 5s
       retries: 5
       start_period: 5s
-    ports:
-      - "127.0.0.1:6380:6379"
 
   migrate:
     <<: *reelio-image
     command: ["alembic", "upgrade", "head"]
     restart: "no"
-    environment: *coordination-environment
+    environment:
+      REELIO_COORDINATION_DATABASE_URL: *coordination-database-url
     depends_on:
       postgres:
         condition: service_healthy
@@ -64,15 +60,36 @@ services:
   api:
     <<: *reelio-image
     restart: unless-stopped
-    environment: &api-environment
-      <<: *coordination-environment
+    environment:
+      REELIO_COORDINATION_DATABASE_URL: *coordination-database-url
       REELIO_ENVIRONMENT: "local"
       REELIO_LOG_LEVEL: "${REELIO_LOG_LEVEL:-INFO}"
       REELIO_ANONYMOUS_OWNER_HMAC_SECRET: "${REELIO_ANONYMOUS_OWNER_HMAC_SECRET:?REELIO_ANONYMOUS_OWNER_HMAC_SECRET must be set}"
+      REELIO_EXTRACTION_ACTIVE_JOB_CAP: "${REELIO_EXTRACTION_ACTIVE_JOB_CAP:-10}"
+    ports:
+      - "127.0.0.1:${REELIO_API_HOST_PORT:-8181}:8181"
+    networks:
+      default:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *reelio-image
+    command: ["reelio-worker"]
+    restart: unless-stopped
+    environment:
+      REELIO_COORDINATION_DATABASE_URL: *coordination-database-url
+      REELIO_ENVIRONMENT: "local"
+      REELIO_LOG_LEVEL: "${REELIO_LOG_LEVEL:-INFO}"
+      REELIO_EXTRACTION_ACTIVE_JOB_CAP: "${REELIO_EXTRACTION_ACTIVE_JOB_CAP:-10}"
+      REELIO_COORDINATION_HMAC_SECRET: "${REELIO_COORDINATION_HMAC_SECRET:?REELIO_COORDINATION_HMAC_SECRET must be set}"
+      REELIO_COORDINATION_RETENTION_SECONDS: "${REELIO_COORDINATION_RETENTION_SECONDS:-86400}"
       REELIO_CACHE_ENABLED: "true"
       REELIO_CACHE_REDIS_URL: "redis://redis:6379/0"
       REELIO_CACHE_KEY_SECRET: "${REELIO_CACHE_KEY_SECRET:?REELIO_CACHE_KEY_SECRET must be set}"
-      REELIO_COORDINATION_RETENTION_SECONDS: "${REELIO_COORDINATION_RETENTION_SECONDS:-86400}"
       REELIO_TEXTIFY_ORIGIN: "${REELIO_TEXTIFY_ORIGIN:-http://textify:8182}"
       REELIO_TEXTIFY_REQUEST_TIMEOUT_SECONDS: "${REELIO_TEXTIFY_REQUEST_TIMEOUT_SECONDS:-5.0}"
       REELIO_TEXTIFY_ADMISSION_CAPACITY_RETRY_BUDGET_SECONDS: "${REELIO_TEXTIFY_ADMISSION_CAPACITY_RETRY_BUDGET_SECONDS:-10.0}"
@@ -111,26 +128,6 @@ services:
       REELIO_OPEN_LIBRARY_BASE_URL: "${REELIO_OPEN_LIBRARY_BASE_URL:-https://openlibrary.org}"
       REELIO_OPEN_LIBRARY_REQUEST_TIMEOUT_SECONDS: "${REELIO_OPEN_LIBRARY_REQUEST_TIMEOUT_SECONDS:-10}"
       REELIO_OPEN_LIBRARY_REQUESTS_PER_SECOND: "${REELIO_OPEN_LIBRARY_REQUESTS_PER_SECOND:-3}"
-    ports:
-      - "127.0.0.1:${REELIO_API_HOST_PORT:-8181}:8181"
-    networks:
-      default:
-      reelio-textify:
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-
-  worker:
-    <<: *reelio-image
-    command: ["reelio-worker"]
-    restart: unless-stopped
-    environment:
-      <<: *api-environment
-      REELIO_ANONYMOUS_OWNER_HMAC_SECRET: ""
       REELIO_EXTRACTION_WORKER_CONCURRENCY: "${REELIO_EXTRACTION_WORKER_CONCURRENCY:-2}"
       REELIO_EXTRACTION_LEASE_LIFETIME_SECONDS: "${REELIO_EXTRACTION_LEASE_LIFETIME_SECONDS:-60}"
       REELIO_EXTRACTION_HEARTBEAT_INTERVAL_SECONDS: "${REELIO_EXTRACTION_HEARTBEAT_INTERVAL_SECONDS:-15}"
@@ -152,8 +149,6 @@ services:
       reelio-textify:
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully

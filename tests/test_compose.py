@@ -27,6 +27,74 @@ _REQUIRED_ENVIRONMENT = {
     "REELIO_OPEN_LIBRARY_CONTACT_EMAIL": "operator@example.invalid",
 }
 
+_MIGRATE_ENVIRONMENT = {"REELIO_COORDINATION_DATABASE_URL"}
+_API_ENVIRONMENT = {
+    "REELIO_COORDINATION_DATABASE_URL",
+    "REELIO_ENVIRONMENT",
+    "REELIO_LOG_LEVEL",
+    "REELIO_ANONYMOUS_OWNER_HMAC_SECRET",
+    "REELIO_EXTRACTION_ACTIVE_JOB_CAP",
+}
+_WORKER_ENVIRONMENT = {
+    "REELIO_COORDINATION_DATABASE_URL",
+    "REELIO_ENVIRONMENT",
+    "REELIO_LOG_LEVEL",
+    "REELIO_EXTRACTION_ACTIVE_JOB_CAP",
+    "REELIO_COORDINATION_HMAC_SECRET",
+    "REELIO_COORDINATION_RETENTION_SECONDS",
+    "REELIO_CACHE_ENABLED",
+    "REELIO_CACHE_REDIS_URL",
+    "REELIO_CACHE_KEY_SECRET",
+    "REELIO_TEXTIFY_ORIGIN",
+    "REELIO_TEXTIFY_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_TEXTIFY_ADMISSION_CAPACITY_RETRY_BUDGET_SECONDS",
+    "REELIO_TEXTIFY_TRANSPORT_RETRY_BUDGET_SECONDS",
+    "REELIO_TEXTIFY_RESULT_RETENTION_SECONDS",
+    "REELIO_LLM_PROVIDER",
+    "REELIO_MAX_SOURCE_TITLE_CHARS",
+    "REELIO_MAX_DESCRIPTION_CHARS",
+    "REELIO_MAX_TRANSCRIPT_LANGUAGE_CHARS",
+    "REELIO_MAX_TRANSCRIPT_CHARS",
+    "REELIO_OPENAI_API_KEY",
+    "REELIO_OPENAI_MODEL",
+    "REELIO_OPENAI_REASONING_EFFORT",
+    "REELIO_OPENAI_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_OPENAI_MAX_OUTPUT_TOKENS",
+    "REELIO_OPENAI_MAX_RETRIES",
+    "REELIO_DEEPSEEK_API_KEY",
+    "REELIO_DEEPSEEK_BASE_URL",
+    "REELIO_DEEPSEEK_MODEL",
+    "REELIO_DEEPSEEK_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_DEEPSEEK_TEMPERATURE",
+    "REELIO_DEEPSEEK_MAX_OUTPUT_TOKENS",
+    "REELIO_DEEPSEEK_MAX_RETRIES",
+    "REELIO_TMDB_API_KEY",
+    "REELIO_TMDB_BASE_URL",
+    "REELIO_TMDB_IMAGE_BASE_URL",
+    "REELIO_TMDB_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_SPOTIFY_CLIENT_ID",
+    "REELIO_SPOTIFY_CLIENT_SECRET",
+    "REELIO_SPOTIFY_DEFAULT_MARKET",
+    "REELIO_SPOTIFY_BASE_URL",
+    "REELIO_SPOTIFY_TOKEN_URL",
+    "REELIO_SPOTIFY_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_SPOTIFY_TOKEN_EXPIRY_SKEW_SECONDS",
+    "REELIO_OPEN_LIBRARY_CONTACT_EMAIL",
+    "REELIO_OPEN_LIBRARY_BASE_URL",
+    "REELIO_OPEN_LIBRARY_REQUEST_TIMEOUT_SECONDS",
+    "REELIO_OPEN_LIBRARY_REQUESTS_PER_SECOND",
+    "REELIO_EXTRACTION_WORKER_CONCURRENCY",
+    "REELIO_EXTRACTION_LEASE_LIFETIME_SECONDS",
+    "REELIO_EXTRACTION_HEARTBEAT_INTERVAL_SECONDS",
+    "REELIO_EXTRACTION_WORKER_POLL_INTERVAL_SECONDS",
+}
+_WORKER_ONLY_ENVIRONMENT = _WORKER_ENVIRONMENT - {
+    "REELIO_COORDINATION_DATABASE_URL",
+    "REELIO_ENVIRONMENT",
+    "REELIO_LOG_LEVEL",
+    "REELIO_EXTRACTION_ACTIVE_JOB_CAP",
+}
+
 
 def _compose_is_available() -> bool:
     """Return whether the local Docker Compose CLI can render configurations."""
@@ -217,39 +285,58 @@ def test_compose_renders_local_deployment_contract() -> None:
     _depends_on(migrate, "postgres", "service_healthy")
     migrate_environment = migrate["environment"]
     assert isinstance(migrate_environment, dict)
-    assert set(migrate_environment) == {
-        "REELIO_COORDINATION_DATABASE_URL",
-        "REELIO_COORDINATION_HMAC_SECRET",
-    }
+    assert set(migrate_environment) == _MIGRATE_ENVIRONMENT
     assert migrate_environment["REELIO_COORDINATION_DATABASE_URL"] == (
         "postgresql+asyncpg://reelio:url-safe-postgres-password@postgres:5432/reelio"
     )
 
     assert api["restart"] == "unless-stopped"
+    assert api["command"] is None
+    assert "healthcheck" not in api
     _depends_on(api, "postgres", "service_healthy")
-    _depends_on(api, "redis", "service_healthy")
     _depends_on(api, "migrate", "service_completed_successfully")
+    api_dependencies = api["depends_on"]
+    assert isinstance(api_dependencies, dict)
+    assert "redis" not in api_dependencies
     _assert_loopback_api_port(api, 8181)
     api_networks = api["networks"]
     assert isinstance(api_networks, dict)
-    assert set(api_networks) == {"default", "reelio-textify"}
+    assert set(api_networks) == {"default"}
     api_environment = api["environment"]
     assert isinstance(api_environment, dict)
+    assert set(api_environment) == _API_ENVIRONMENT
+    assert not set(api_environment) & _WORKER_ONLY_ENVIRONMENT
+    assert api_environment["REELIO_COORDINATION_DATABASE_URL"] == (
+        "postgresql+asyncpg://reelio:url-safe-postgres-password@postgres:5432/reelio"
+    )
     assert api_environment["REELIO_ENVIRONMENT"] == "local"
+    assert api_environment["REELIO_LOG_LEVEL"] == "INFO"
     assert api_environment["REELIO_ANONYMOUS_OWNER_HMAC_SECRET"] == ("anonymous-owner-hmac-secret")
-    assert api_environment["REELIO_CACHE_ENABLED"] == "true"
-    assert api_environment["REELIO_CACHE_REDIS_URL"] == "redis://redis:6379/0"
-    assert api_environment["REELIO_TEXTIFY_ORIGIN"] == "http://textify:8182"
+    assert api_environment["REELIO_EXTRACTION_ACTIVE_JOB_CAP"] == "10"
 
     assert worker["command"] == ["reelio-worker"]
     assert worker["restart"] == "unless-stopped"
+    assert "deploy" not in worker
     _depends_on(worker, "postgres", "service_healthy")
-    _depends_on(worker, "redis", "service_healthy")
     _depends_on(worker, "migrate", "service_completed_successfully")
+    worker_dependencies = worker["depends_on"]
+    assert isinstance(worker_dependencies, dict)
+    assert "redis" not in worker_dependencies
     worker_networks = worker["networks"]
     assert isinstance(worker_networks, dict)
     assert set(worker_networks) == {"default", "reelio-textify"}
     assert not worker.get("ports")
+    worker_environment = worker["environment"]
+    assert isinstance(worker_environment, dict)
+    assert set(worker_environment) == _WORKER_ENVIRONMENT
+    assert "REELIO_ANONYMOUS_OWNER_HMAC_SECRET" not in worker_environment
+    assert worker_environment["REELIO_COORDINATION_DATABASE_URL"] == (
+        "postgresql+asyncpg://reelio:url-safe-postgres-password@postgres:5432/reelio"
+    )
+    assert worker_environment["REELIO_COORDINATION_HMAC_SECRET"] == ("coordination-hmac-secret")
+    assert worker_environment["REELIO_CACHE_REDIS_URL"] == "redis://redis:6379/0"
+    assert worker_environment["REELIO_TEXTIFY_ORIGIN"] == "http://textify:8182"
+    assert worker_environment["REELIO_EXTRACTION_WORKER_CONCURRENCY"] == "2"
     worker_healthcheck = _healthcheck(worker)
     worker_healthcheck_test = worker_healthcheck["test"]
     assert isinstance(worker_healthcheck_test, list)
@@ -263,12 +350,7 @@ def test_compose_renders_local_deployment_contract() -> None:
         == "postgres@sha256:d74eeac9a635390a49bc21bd49fccd973de707e2a53a76ac49b552b8712ec46f"
     )
     assert postgres["restart"] == "unless-stopped"
-    ports = postgres["ports"]
-    assert isinstance(ports, list)
-    assert len(ports) == 1
-    assert ports[0]["host_ip"] == "127.0.0.1"
-    assert ports[0]["target"] == 5432
-    assert str(ports[0]["published"]) == "5434"
+    assert not postgres.get("ports")
     _assert_postgres_data_mount(postgres)
     postgres_healthcheck = _healthcheck(postgres)
     assert postgres_healthcheck["test"] == [
@@ -281,12 +363,7 @@ def test_compose_renders_local_deployment_contract() -> None:
     assert postgres_healthcheck["start_period"] == "30s"
 
     assert redis["restart"] == "unless-stopped"
-    ports = redis["ports"]
-    assert isinstance(ports, list)
-    assert len(ports) == 1
-    assert ports[0]["host_ip"] == "127.0.0.1"
-    assert ports[0]["target"] == 6379
-    assert str(ports[0]["published"]) == "6380"
+    assert not redis.get("ports")
     assert not redis.get("volumes")
     assert "mem_limit" not in redis
     assert redis["command"] == [
@@ -310,6 +387,10 @@ def test_compose_renders_local_deployment_contract() -> None:
         private_networks = private_service.get("networks", {})
         assert isinstance(private_networks, dict)
         assert "reelio-textify" not in private_networks
+    for service in (migrate, postgres, redis, worker):
+        assert not service.get("ports")
+    for service in (api, migrate, redis, worker):
+        assert not service.get("volumes")
 
     networks = rendered["networks"]
     assert isinstance(networks, dict)
