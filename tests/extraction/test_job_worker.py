@@ -555,16 +555,10 @@ async def test_public_job_lifecycle_runs_the_real_pipeline_and_mapper() -> None:
     )
     worker = ExtractionJobWorker(store, pipeline)
 
-    async def pipeline_factory() -> ExtractionPipeline:
-        return pipeline
-
     async def job_store_factory() -> InMemoryExtractionJobStore:
         return store
 
-    application = create_app(
-        pipeline_factory=pipeline_factory,
-        job_store_factory=job_store_factory,
-    )
+    application = create_app(job_store_factory=job_store_factory)
     expected_result = {
         "market": "JP",
         "source": {
@@ -646,16 +640,10 @@ async def test_internal_transcript_job_http_lifecycle_bypasses_the_source_provid
     )
     worker = ExtractionJobWorker(store, pipeline)
 
-    async def pipeline_factory() -> ExtractionPipeline:
-        return pipeline
-
     async def job_store_factory() -> InMemoryExtractionJobStore:
         return store
 
-    application = create_app(
-        pipeline_factory=pipeline_factory,
-        job_store_factory=job_store_factory,
-    )
+    application = create_app(job_store_factory=job_store_factory)
 
     async with application.router.lifespan_context(application):
         transport = ASGITransport(app=application)

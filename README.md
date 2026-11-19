@@ -152,7 +152,29 @@ GET /health
 {"status": "ok"}
 ```
 
-### Extract mentions
+### Durable Extraction Jobs
+
+`POST /api/extraction-jobs` is the recommended API for new callers.
+It durably admits one Source Extraction Job and returns `202 Accepted` with a `Location` header for its status resource.
+Supply an `Idempotency-Key` UUID on each admission.
+The API issues an anonymous HttpOnly owner cookie, which the caller must retain when polling the returned location.
+
+```bash
+curl -c reelio-owner.cookie \
+  -X POST http://127.0.0.1:8000/api/extraction-jobs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 00000000-0000-4000-8000-000000000001' \
+  -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
+
+curl -b reelio-owner.cookie \
+  http://127.0.0.1:8000/api/extraction-jobs/<job_id>
+```
+
+Poll a queued or running job after its `Retry-After: 1` response header.
+The status resource returns `queued`, `running`, `succeeded` with the extraction result, or `failed` with the stable error payload.
+Admission and status responses are `Cache-Control: no-store`.
+
+### Synchronous compatibility extraction
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/extractions \
@@ -160,10 +182,10 @@ curl -X POST http://127.0.0.1:8000/api/extractions \
   -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
 ```
 
-`POST /api/extractions` accepts a public video `url`.
-It also accepts an optional two-letter Spotify `market`, such as `US` or `JP`.
-The market changes Spotify lookups only.
-Textify backs Source inspection and Transcript acquisition while Reelio preserves the synchronous public response and Reelio-owned errors.
+`POST /api/extractions` is a deprecated temporary compatibility endpoint for existing synchronous callers.
+It accepts a public video `url` and an optional two-letter Spotify `market`, such as `US` or `JP`.
+The endpoint privately admits one durable Source Extraction Job, waits for a worker-completed terminal result, and returns the established synchronous response without a job identifier or owner cookie.
+New callers should use the durable Extraction Job workflow above.
 
 The response contains:
 
@@ -211,8 +233,8 @@ Failures use a stable response shape:
 }
 ```
 
-Common failures are invalid or unsupported URLs (`400`), unavailable sources (`404`), duration limits (`413`), provider failures (`502`), and provider timeouts (`504`).
-Temporary Source-and-Transcript acquisition or durable coordination unavailability returns `503` with `transcription_unavailable` and `Retry-After: 2`.
+Admission capacity or durable-store outages return `503` with `extraction_capacity_exceeded` or `extraction_unavailable` and `Retry-After: 2`.
+A terminal Source-and-Transcript availability failure returns `503` with `transcription_unavailable` and `Retry-After: 2`.
 
 ### Direct Transcript Submission
 

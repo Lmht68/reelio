@@ -167,6 +167,58 @@ class PipelineTimeoutError(ExtractionError):
     retryable: ClassVar[bool] = True
 
 
+_FAILURE_CONTRACTS = {
+    error_type.code: (error_type.status_code, error_type.retry_after_seconds)
+    for error_type in (
+        InvalidSourceError,
+        UnsupportedPlatformError,
+        SourceUnavailableError,
+        DurationLimitExceededError,
+        InterpretationInputTooLargeError,
+        MetadataProviderError,
+        TranscriptionError,
+        TranscriptionUnavailableError,
+        MentionInterpretationError,
+        InvalidLLMResponseError,
+        EnrichmentError,
+        CatalogProviderError,
+        PipelineTimeoutError,
+    )
+}
+_FAILURE_CONTRACTS[INTERNAL_ERROR_CODE] = (500, None)
+
+
+def extraction_failure_response(error_code: str, error_message: str) -> JSONResponse:
+    """Project a safe stored or direct extraction failure into the public contract.
+
+    Args:
+        error_code: Stable classification recorded by the worker or raised by the pipeline.
+        error_message: Safe detail paired with a recognized classification.
+
+    Returns:
+        The matching public error response, or the generic internal response for an
+        unknown classification.
+    """
+    contract = _FAILURE_CONTRACTS.get(error_code)
+    if contract is None:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {
+                    "code": INTERNAL_ERROR_CODE,
+                    "message": INTERNAL_ERROR_MESSAGE,
+                }
+            },
+        )
+    status_code, retry_after_seconds = contract
+    headers = {"Retry-After": str(retry_after_seconds)} if retry_after_seconds is not None else None
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": error_code, "message": error_message}},
+        headers=headers,
+    )
+
+
 async def extraction_error_handler(request: Request, exc: Exception) -> JSONResponse:
     """Convert an extraction domain error into its public error response.
 
@@ -177,17 +229,9 @@ async def extraction_error_handler(request: Request, exc: Exception) -> JSONResp
     Returns:
         JSONResponse: Error body and status defined by the domain exception.
     """
+    del request
     error = cast(ExtractionError, exc)
-    headers = (
-        {"Retry-After": str(error.retry_after_seconds)}
-        if error.retry_after_seconds is not None
-        else None
-    )
-    return JSONResponse(
-        status_code=error.status_code,
-        content={"error": {"code": error.code, "message": str(error)}},
-        headers=headers,
-    )
+    return extraction_failure_response(error.code, str(error))
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -201,12 +245,4 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
         JSONResponse: Generic internal-error body with HTTP status 500.
     """
     logger.exception("unhandled error", extra={"path": request.url.path})
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": {
-                "code": INTERNAL_ERROR_CODE,
-                "message": INTERNAL_ERROR_MESSAGE,
-            }
-        },
-    )
+    return extraction_failure_response(INTERNAL_ERROR_CODE, INTERNAL_ERROR_MESSAGE)

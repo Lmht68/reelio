@@ -10,7 +10,6 @@ import pytest
 
 from reelio.cache import DisabledCache
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.router import get_pipeline
 from reelio.extraction.service import ExtractionPipeline
 from reelio.extraction.services.catalog.config import SpotifyConfig
 from reelio.extraction.services.catalog.spotify import SpotifyCatalog
@@ -30,6 +29,7 @@ from reelio.extraction.types import (
     TranscriptMethod,
 )
 from reelio.main import app
+from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeBookResolver, FakeScreenWorkResolver
 
 _CANONICAL_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -237,7 +237,7 @@ async def _post_extract(
         ),
         SpotifyMarket("US"),
     )
-    app.dependency_overrides[get_pipeline] = lambda: pipeline
+    harness = ExtractionCompatibilityHarness(pipeline, application=app)
 
     try:
         transport = httpx.ASGITransport(app=app)
@@ -247,6 +247,7 @@ async def _post_extract(
                 json={"url": _CANONICAL_URL, "market": "JP"},
             )
     finally:
+        harness.detach()
         await pipeline.aclose()
         await catalog.aclose()
 

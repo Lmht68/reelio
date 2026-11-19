@@ -12,7 +12,6 @@ import pytest
 
 from reelio.cache import DisabledCache
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.router import get_pipeline
 from reelio.extraction.service import ExtractionPipeline
 from reelio.extraction.services.enrichment.config import OpenLibraryConfig
 from reelio.extraction.services.enrichment.open_library import OpenLibraryBookResolver
@@ -25,6 +24,7 @@ from reelio.extraction.services.interpretation.service import MentionInterpretat
 from reelio.extraction.services.interpretation.types import LLMMessage
 from reelio.extraction.types import Platform, Source, Transcript, TranscriptMethod
 from reelio.main import app
+from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeMusicResolver, FakeScreenWorkResolver
 
 _CANONICAL_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -213,7 +213,7 @@ async def _post_extract(
         ),
         SpotifyMarket("US"),
     )
-    app.dependency_overrides[get_pipeline] = lambda: pipeline
+    harness = ExtractionCompatibilityHarness(pipeline, application=app)
 
     try:
         transport = httpx.ASGITransport(app=app)
@@ -223,8 +223,8 @@ async def _post_extract(
                 json={"url": _CANONICAL_URL, "market": "JP"},
             )
     finally:
+        harness.detach()
         await pipeline.aclose()
-
     return response, interpretation_provider, http_client
 
 
@@ -631,7 +631,7 @@ async def test_extract_maps_open_library_failure_to_catalog_provider_error() -> 
             "message": "Open Library catalog request failed.",
         }
     }
-    assert len(requests) == 2
+    assert len(requests) == 6
     assert http_client.is_closed is True
 
 
@@ -655,7 +655,7 @@ async def test_extract_maps_open_library_timeout_to_pipeline_timeout() -> None:
             "message": "Open Library catalog request timed out.",
         }
     }
-    assert len(requests) == 1
+    assert len(requests) == 3
     assert http_client.is_closed is True
 
 

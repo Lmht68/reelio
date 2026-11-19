@@ -1,12 +1,27 @@
 """HTTP routing and domain-to-schema conversion for extraction."""
 
-from typing import Annotated, cast
+import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, status
+from fastapi.responses import JSONResponse
 
 from reelio.extraction import schemas as extraction_schemas
-from reelio.extraction.response_mapper import map_extraction_response
-from reelio.extraction.service import ExtractionPipelineProtocol
+from reelio.extraction.compatibility import ExtractionCompatibilityService
+from reelio.extraction.exceptions import extraction_failure_response
+from reelio.extraction.job_router import (
+    AnonymousOwnerManagerDependency,
+    JobStoreDependency,
+    capacity_response,
+    unavailable_response,
+)
+from reelio.extraction.jobs import (
+    ExtractionJobCapacityExceededError,
+    ExtractionJobStoreUnavailableError,
+    SucceededExtractionJob,
+)
+
+logger = logging.getLogger(__name__)
 
 _EXTRACT_RESPONSE_EXAMPLE = {
     "market": "US",
@@ -212,24 +227,35 @@ _EXTRACT_RESPONSE_EXAMPLE = {
 router = APIRouter(prefix="/api", tags=["extraction"])
 
 
-def get_pipeline(request: Request) -> ExtractionPipelineProtocol:
-    """Provide the lifespan-owned extraction pipeline.
+def get_compatibility_service(
+    store: JobStoreDependency,
+) -> ExtractionCompatibilityService:
+    """Provide the queue-backed compatibility coordinator for one request.
 
     Args:
-        request: Current request whose application owns the pipeline.
+        store: Lifespan-owned durable Extraction Job store.
 
     Returns:
-        ExtractionPipelineProtocol: The composed extraction pipeline.
+        The coordinator that admits and waits for one Source Extraction Job.
     """
-    return cast(ExtractionPipelineProtocol, request.app.state.extraction_pipeline)
+    return ExtractionCompatibilityService(store)
+
+
+CompatibilityServiceDependency = Annotated[
+    ExtractionCompatibilityService,
+    Depends(get_compatibility_service),
+]
 
 
 @router.post(
     "/extractions",
     status_code=status.HTTP_200_OK,
     response_model=extraction_schemas.ExtractResponse,
-    summary="Extract mentioned Movies, TV Series, Tracks, Music Releases, and Book Works from a public video Source",
+    summary="Temporary synchronous compatibility extraction of Movies, TV Series, Tracks, Music Releases, and Book Works",
+    deprecated=True,
     description=(
+        "Temporary synchronous compatibility endpoint. New callers should use "
+        "`POST /api/extraction-jobs` followed by `GET /api/extraction-jobs/{job_id}`. "
         "Textify backs Source inspection and Transcript acquisition; callers still receive "
         "Reelio's synchronous response and Reelio-owned errors. "
         "Accept a public YouTube, Instagram, Facebook, TikTok, or X video URL and "
@@ -368,19 +394,39 @@ def get_pipeline(request: Request) -> ExtractionPipelineProtocol:
 )
 async def extract(
     payload: extraction_schemas.ExtractRequest,
-    pipeline: Annotated[ExtractionPipelineProtocol, Depends(get_pipeline)],
-) -> extraction_schemas.ExtractResponse:
-    """Extract structured Movie, TV Series, Track, Music Release, and Book Work Mentions.
+    compatibility_service: CompatibilityServiceDependency,
+    owner_manager: AnonymousOwnerManagerDependency,
+) -> extraction_schemas.ExtractResponse | JSONResponse:
+    """Wait for one queue-backed Source job without exposing job lifecycle details.
 
     Args:
-        payload: Validated extraction request containing source URL and optional market.
-        pipeline: ExtractionPipelineProtocol implementation supplied by FastAPI dependency injection.
+        payload: Validated extraction request containing Source URL and optional market.
+        compatibility_service: Durable admission and terminal-wait coordinator.
+        owner_manager: Anonymous owner resolver used only for the private job lookup.
 
     Returns:
-        ExtractResponse: Effective market, canonical source, transcript, and results.
-
-    Raises:
-        ExtractionError: If the pipeline raises an extraction domain error.
+        ExtractResponse: Existing successful Source extraction response.
+        JSONResponse: Existing safe domain or durable-admission failure response.
     """
-    result = await pipeline.run(payload.url, payload.market)
-    return map_extraction_response(result)
+    logger.info(
+        "synchronous extraction compatibility request",
+        extra={"stage": "extraction_compatibility"},
+    )
+    owner = owner_manager.resolve_or_issue(None)
+    try:
+        terminal_job = await compatibility_service.extract(
+            payload.url,
+            payload.market,
+            owner.digest,
+        )
+    except ExtractionJobCapacityExceededError:
+        return capacity_response()
+    except ExtractionJobStoreUnavailableError:
+        return unavailable_response()
+
+    if isinstance(terminal_job, SucceededExtractionJob):
+        result = terminal_job.result
+        if isinstance(result, extraction_schemas.ExtractResponse):
+            return result
+        raise RuntimeError("Source compatibility job returned a Transcript result")
+    return extraction_failure_response(terminal_job.error_code, terminal_job.error_message)

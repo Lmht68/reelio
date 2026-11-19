@@ -13,40 +13,31 @@ from reelio.extraction.exceptions import (
     extraction_error_handler,
     unhandled_error_handler,
 )
-from reelio.extraction.factory import create_production_extraction_pipeline
 from reelio.extraction.job_router import internal_router
 from reelio.extraction.job_router import router as extraction_job_router
 from reelio.extraction.job_store import create_production_extraction_job_store
 from reelio.extraction.jobs import ExtractionJobStore
 from reelio.extraction.router import router as extraction_router
-from reelio.extraction.service import ExtractionPipelineProtocol
 from reelio.logging import configure_logging
 from reelio.ops import router as ops_router
 
 _DOCS_ENVIRONMENTS = {Environment.LOCAL, Environment.STAGING}
 _INTERNAL_API_ENVIRONMENTS = {Environment.LOCAL, Environment.STAGING}
-_PipelineFactory = Callable[[], Awaitable[ExtractionPipelineProtocol]]
 _JobStoreFactory = Callable[[], Awaitable[ExtractionJobStore]]
 
 
 @asynccontextmanager
 async def _managed_lifespan(
     application: FastAPI,
-    pipeline_factory: _PipelineFactory,
     job_store_factory: _JobStoreFactory,
 ) -> AsyncGenerator[None]:
     async with AsyncExitStack() as exit_stack:
         job_store = await job_store_factory()
         exit_stack.push_async_callback(job_store.aclose)
-        pipeline = await pipeline_factory()
-        exit_stack.push_async_callback(pipeline.aclose)
         application.state.extraction_job_store = job_store
-        application.state.extraction_pipeline = pipeline
         try:
             yield
         finally:
-            if hasattr(application.state, "extraction_pipeline"):
-                del application.state.extraction_pipeline
             if hasattr(application.state, "extraction_job_store"):
                 del application.state.extraction_job_store
 
@@ -61,36 +52,28 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
     Yields:
         None: While the application is running.
     """
-    async with _managed_lifespan(
-        application,
-        create_production_extraction_pipeline,
-        create_production_extraction_job_store,
-    ):
+    async with _managed_lifespan(application, create_production_extraction_job_store):
         yield
 
 
 def _lifespan_for(
-    pipeline_factory: _PipelineFactory,
     job_store_factory: _JobStoreFactory,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     @asynccontextmanager
     async def configured_lifespan(application: FastAPI) -> AsyncGenerator[None]:
-        async with _managed_lifespan(application, pipeline_factory, job_store_factory):
+        async with _managed_lifespan(application, job_store_factory):
             yield
 
     return configured_lifespan
 
 
 def create_app(
-    pipeline_factory: _PipelineFactory | None = None,
     job_store_factory: _JobStoreFactory | None = None,
     anonymous_owner_manager: AnonymousOwnerManager | None = None,
 ) -> FastAPI:
     """Build and configure the Reelio FastAPI application.
 
     Args:
-        pipeline_factory: Optional asynchronous factory used to compose the
-            lifespan-owned pipeline. The production factory is used when omitted.
         job_store_factory: Optional asynchronous factory used to compose the
             lifespan-owned durable Extraction Job store. The production factory is used
             when omitted.
@@ -101,12 +84,7 @@ def create_app(
         FastAPI: The composed application instance.
     """
     configured_lifespan = (
-        lifespan
-        if pipeline_factory is None and job_store_factory is None
-        else _lifespan_for(
-            pipeline_factory or create_production_extraction_pipeline,
-            job_store_factory or create_production_extraction_job_store,
-        )
+        lifespan if job_store_factory is None else _lifespan_for(job_store_factory)
     )
     owner_manager = anonymous_owner_manager or AnonymousOwnerManager(
         AnonymousOwnerConfig()  # type: ignore[call-arg]  # BaseSettings resolves the required secret.

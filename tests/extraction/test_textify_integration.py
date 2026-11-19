@@ -53,7 +53,7 @@ from reelio.extraction.services.textify import (
     TextifySourceTranscriptProvider,
 )
 from reelio.extraction.worker import ExtractionJobWorker
-from reelio.main import create_app
+from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeInterpretationService, FakeResultAggregator
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -751,40 +751,18 @@ class _CleanupFailingCoordinationRepository:
         await self._repository.aclose()
 
 
-async def _pipeline_factory(pipeline: ExtractionPipeline) -> ExtractionPipeline:
-    """Return one already-composed pipeline to the application lifespan."""
-    return pipeline
-
-
-async def _job_store_factory() -> InMemoryExtractionJobStore:
-    """Return one isolated deterministic store for synchronous pipeline tests."""
-    return InMemoryExtractionJobStore()
-
-
 async def _request_public_extraction(
     pipeline: ExtractionPipeline,
     submitted_url: str = _SUBMITTED_URL,
     adapter_log_handler: logging.Handler | None = None,
 ) -> httpx.Response:
-    """Exercise one public Extraction request through a lifespan-owned pipeline.
-
-    Args:
-        pipeline: Extraction pipeline owned by the test application lifespan.
-        submitted_url: Source URL sent through the public Extraction route.
-        adapter_log_handler: Optional handler attached after application logging setup.
-
-    Returns:
-        Public Extraction HTTP response.
-    """
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    """Exercise one public Extraction request with a separately owned worker."""
+    harness = ExtractionCompatibilityHarness(pipeline)
     adapter_logger = logging.getLogger("reelio.extraction.services.textify")
     if adapter_log_handler is not None:
         adapter_logger.addHandler(adapter_log_handler)
     try:
-        async with application.router.lifespan_context(application):
+        async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
             async with httpx.AsyncClient(
                 transport=transport,
@@ -902,12 +880,9 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
         waits.append(seconds)
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -917,11 +892,13 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
                 "/api/extractions",
                 json={"url": _SUBMITTED_URL},
             )
-            transcript_response = await client.post(
+            transcript_admission = await client.post(
                 "/api/internal/extractions",
                 json={"transcript": "Submitted transcript text."},
+                headers={"Idempotency-Key": str(uuid4())},
             )
-
+            await harness.worker.run_until_idle()
+            transcript_response = await client.get(transcript_admission.headers["Location"])
     assert public_response.status_code == 200
     assert public_response.json()["source"] == {
         "platform": "youtube",
@@ -937,6 +914,7 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
         "language": "en",
         "text": "Textify integration transcript.",
     }
+    assert transcript_admission.status_code == 202
     assert transcript_response.status_code == 200
     assert transcript_response.json()["transcript"] == {
         "method": "text_submission",
@@ -994,12 +972,9 @@ async def test_repeated_public_extraction_uses_confirmed_textify_result_cache(
             textify_settings=_textify_settings(result_retention_seconds=120),
             cache=cache,
         )
-        application = create_app(
-            pipeline_factory=lambda: _pipeline_factory(pipeline),
-            job_store_factory=_job_store_factory,
-        )
+        harness = ExtractionCompatibilityHarness(pipeline)
 
-        async with application.router.lifespan_context(application):
+        async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
             async with httpx.AsyncClient(
                 transport=transport,
@@ -1043,12 +1018,9 @@ async def test_public_extraction_preserves_textify_youtube_captions(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1089,18 +1061,12 @@ async def test_concurrent_public_extractions_share_one_textify_job(
         server,
         sleeper,
     )
-    first_application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(first_pipeline),
-        job_store_factory=_job_store_factory,
-    )
-    second_application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(second_pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    first_harness = ExtractionCompatibilityHarness(first_pipeline)
+    second_harness = ExtractionCompatibilityHarness(second_pipeline)
 
     async with (
-        first_application.router.lifespan_context(first_application),
-        second_application.router.lifespan_context(second_application),
+        first_harness.lifespan() as first_application,
+        second_harness.lifespan() as second_application,
     ):
         first_transport = httpx.ASGITransport(app=first_application)
         second_transport = httpx.ASGITransport(app=second_application)
@@ -1150,12 +1116,9 @@ async def test_ambiguous_admission_retries_the_durable_textify_identity(
         sleeper,
         lost_response_transport,
     )
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1182,11 +1145,11 @@ async def test_ambiguous_admission_retries_the_durable_textify_identity(
     assert server.cancellation_paths == []
 
 
-async def test_restart_after_request_cancellation_resumes_the_active_textify_job(
+async def test_worker_restart_after_request_cancellation_resumes_the_active_textify_job(
     migrated_coordination_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Resume an attached job after caller cancellation and application shutdown."""
+    """Keep a cancelled compatibility wait separate from durable worker execution."""
     monkeypatch.setattr(app_settings, "environment", Environment.LOCAL)
     server = _TextifyContractServer("faster_whisper", active_polls=1)
     first_poll_sleep_started = asyncio.Event()
@@ -1201,27 +1164,26 @@ async def test_restart_after_request_cancellation_resumes_the_active_textify_job
         server,
         blocking_sleeper,
     )
-    first_application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(first_pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    first_harness = ExtractionCompatibilityHarness(first_pipeline, auto_run_worker=False)
 
-    async with first_application.router.lifespan_context(first_application):
-        transport = httpx.ASGITransport(app=first_application)
+    async with first_harness.lifespan() as application:
+        transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            first_request = asyncio.create_task(
-                client.post("/api/extractions", json={"url": _SUBMITTED_URL})
-            )
+            request = await first_harness.start_request(client, _SUBMITTED_URL)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+            worker_task = asyncio.create_task(first_harness.worker.run_until_idle())
             await first_poll_sleep_started.wait()
             stored_coordinations = await _stored_coordinations(migrated_coordination_database)
             assert len(stored_coordinations) == 1
             assert stored_coordinations[0][2] == server.capability_links[0]
-            first_request.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first_request
+            await first_harness.worker.shutdown()
+            assert await worker_task == 0
 
     resumed_waits: list[float] = []
 
@@ -1233,24 +1195,17 @@ async def test_restart_after_request_cancellation_resumes_the_active_textify_job
         server,
         resumed_sleeper,
     )
-    resumed_application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(resumed_pipeline),
-        job_store_factory=_job_store_factory,
+    resumed_harness = ExtractionCompatibilityHarness(
+        resumed_pipeline,
+        clock=first_harness.clock,
+        store=first_harness.store,
     )
+    try:
+        assert await resumed_harness.worker.run_until_idle() == 1
+    finally:
+        await resumed_harness.aclose()
 
-    async with resumed_application.router.lifespan_context(resumed_application):
-        transport = httpx.ASGITransport(app=resumed_application)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://reelio.test",
-        ) as client:
-            resumed_response = await client.post(
-                "/api/extractions",
-                json={"url": _SUBMITTED_URL},
-            )
-
-    assert resumed_response.status_code == 200
-    assert resumed_waits == [0, 0]
+    assert resumed_waits == [0]
     assert server.inspection_statuses == ["processing", "finished"]
     assert server.request_paths == [
         "/api/v1/transcription-jobs",
@@ -1367,12 +1322,9 @@ async def test_distinct_exact_urls_receive_distinct_textify_coordination_identit
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1437,12 +1389,9 @@ async def test_distinct_exact_urls_create_independent_textify_result_cache_entri
             sleeper,
             cache=cache,
         )
-        application = create_app(
-            pipeline_factory=lambda: _pipeline_factory(pipeline),
-            job_store_factory=_job_store_factory,
-        )
+        harness = ExtractionCompatibilityHarness(pipeline)
 
-        async with application.router.lifespan_context(application):
+        async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
             async with httpx.AsyncClient(
                 transport=transport,
@@ -1516,12 +1465,9 @@ async def test_active_textify_coordination_has_no_result_cache_until_completion(
             sleeper,
             cache=cache,
         )
-        application = create_app(
-            pipeline_factory=lambda: _pipeline_factory(pipeline),
-            job_store_factory=_job_store_factory,
-        )
+        harness = ExtractionCompatibilityHarness(pipeline)
 
-        async with application.router.lifespan_context(application):
+        async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
             async with httpx.AsyncClient(
                 transport=transport,
@@ -1762,12 +1708,9 @@ async def test_public_extraction_retires_terminal_textify_coordination(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1806,12 +1749,9 @@ async def test_public_extraction_retires_stale_capability_without_resubmitting(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1926,12 +1866,9 @@ async def test_public_extraction_replaces_expired_matching_coordination_after_bo
     )
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
 
-    async with application.router.lifespan_context(application):
+    async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(
             transport=transport,
@@ -1983,17 +1920,15 @@ async def test_public_extraction_returns_unavailable_before_textify_when_postgre
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    application = create_app(
-        pipeline_factory=lambda: _pipeline_factory(pipeline),
-        job_store_factory=_job_store_factory,
-    )
+    harness = ExtractionCompatibilityHarness(pipeline)
+    application = harness.application
     coordination_url = make_url(migrated_coordination_database)
     database_name = coordination_url.database
     assert database_name is not None
     admin_url = make_url(os.environ["REELIO_TEST_DATABASE_URL"])
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     try:
-        async with application.router.lifespan_context(application):
+        async with harness.lifespan():
             async with admin_engine.connect() as connection:
                 await connection.execute(
                     text(

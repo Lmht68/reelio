@@ -10,12 +10,10 @@ from typing import Protocol, cast
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
 from pydantic import SecretStr
 from redis.asyncio import Redis
 
 import reelio.extraction.factory as factory_module
-import reelio.main as main_module
 from reelio.cache import (
     CacheCodecError,
     CacheConfig,
@@ -41,7 +39,6 @@ from reelio.cache.redis import (
     _RedisClient,
 )
 from reelio.config import Environment
-from reelio.extraction.job_store import InMemoryExtractionJobStore
 from reelio.extraction.market import SpotifyMarket
 
 pytestmark = pytest.mark.redis_smoke
@@ -485,10 +482,10 @@ async def test_real_cache_fails_open_when_redis_is_unavailable() -> None:
         await cache.aclose()
 
 
-async def test_real_lifespan_closes_pipeline_provider_before_cache_client(
+async def test_real_worker_pipeline_closes_provider_before_cache_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Close factory-composed provider resources before one real cache/client close."""
+    """Close worker-owned provider resources before the shared cache client."""
     redis_url = _redis_url_or_skip()
     settings = _smoke_settings(redis_url)
     namespace = _smoke_namespace(settings)
@@ -593,14 +590,10 @@ async def test_real_lifespan_closes_pipeline_provider_before_cache_client(
     )
     monkeypatch.setattr(factory_module, "ExtractionPipeline", _FactoryPipeline)
 
-    async def job_store_factory() -> InMemoryExtractionJobStore:
-        return InMemoryExtractionJobStore()
-
-    application: FastAPI = main_module.create_app(job_store_factory=job_store_factory)
+    pipeline = await factory_module.create_production_extraction_pipeline()
 
     try:
-        async with application.router.lifespan_context(application):
-            pass
+        await pipeline.aclose()
         assert events == ["provider", "pipeline", "cache", "client"]
         assert events.count("cache") == 1
         assert tracing_client.close_calls == 1

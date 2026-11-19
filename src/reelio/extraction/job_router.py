@@ -183,9 +183,9 @@ async def _admit_job(
     try:
         job = await admit()
     except ExtractionJobCapacityExceededError:
-        response = _capacity_response()
+        response = capacity_response()
     except ExtractionJobStoreUnavailableError:
-        response = _unavailable_response()
+        response = unavailable_response()
     else:
         accepted = job_schemas.AcceptedExtractionJob(
             job_id=job.job_id,
@@ -241,7 +241,7 @@ async def get_extraction_job(
     try:
         job = await store.get_for_owner(job_id, owner.digest)
     except ExtractionJobStoreUnavailableError:
-        return _unavailable_response()
+        return unavailable_response()
 
     if job is None:
         return _not_found_response()
@@ -315,7 +315,7 @@ def _not_found_response() -> JSONResponse:
     )
 
 
-def _unavailable_response() -> JSONResponse:
+def unavailable_response() -> JSONResponse:
     """Return the shared safe response for durable job-store outages.
 
     Returns:
@@ -333,7 +333,7 @@ def _unavailable_response() -> JSONResponse:
     )
 
 
-def _capacity_response() -> JSONResponse:
+def capacity_response() -> JSONResponse:
     """Return the safe retryable response for temporarily full job capacity.
 
     Returns:

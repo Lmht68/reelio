@@ -29,7 +29,6 @@ from reelio.extraction.exceptions import (
     UnsupportedPlatformError,
 )
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.router import get_pipeline
 from reelio.extraction.schemas import ExtractResponse
 from reelio.extraction.service import ExtractionPipeline, ExtractionPipelineProtocol
 from reelio.extraction.services.interpretation.config import (
@@ -74,17 +73,23 @@ from reelio.extraction.types import (
     TVSeriesResult,
 )
 from reelio.main import app
+from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import (
     FakeInterpretationService as _FakeInterpretationService,
 )
 from tests.extraction.fakes import FakeResultAggregator as _FakeResultAggregator
 
+_INSTALLED_HARNESSES: list[ExtractionCompatibilityHarness] = []
+
 
 @pytest.fixture(autouse=True)
 def clear_dependency_overrides() -> Iterator[None]:
-    """Clear dependency overrides before and after every extraction test."""
+    """Clear compatibility harnesses before and after every extraction test."""
     app.dependency_overrides.clear()
     yield
+    for harness in _INSTALLED_HARNESSES:
+        harness.detach()
+    _INSTALLED_HARNESSES.clear()
     app.dependency_overrides.clear()
 
 
@@ -378,7 +383,8 @@ def _pipeline(
 
 
 def _install_pipeline(application: FastAPI, pipeline: ExtractionPipelineProtocol) -> None:
-    application.dependency_overrides[get_pipeline] = lambda: pipeline
+    harness = ExtractionCompatibilityHarness(pipeline, application=application)
+    _INSTALLED_HARNESSES.append(harness)
 
 
 async def test_extract_returns_resolved_and_unresolved_screen_work_and_music_results(
@@ -1635,6 +1641,9 @@ async def test_extract_is_documented_in_openapi(client: AsyncClient) -> None:
     assert "worldwide-edition" in operation["description"]
     assert "Music Releases" in operation["summary"]
     assert "Book Works" in operation["summary"]
+    assert operation["deprecated"] is True
+    assert "Temporary synchronous compatibility endpoint" in operation["description"]
+    assert "POST /api/extraction-jobs" in operation["description"]
     assert "Book Work Results retain their interpreted Book Mention" in operation["description"]
     assert "Open Library Work title" in operation["description"]
     assert (
