@@ -140,7 +140,9 @@ def downgrade() -> None:
     op.drop_constraint(_LIFECYCLE_CONSTRAINT, _TABLE_NAME, type_="check")
     op.drop_constraint(_INPUT_STATE_CONSTRAINT, _TABLE_NAME, type_="check")
     op.drop_constraint(_SOURCE_URL_LENGTH_CONSTRAINT, _TABLE_NAME, type_="check")
-    op.execute(sa.text("UPDATE extraction_job SET source_url = 'redacted' WHERE source_url IS NULL"))
+    op.execute(
+        sa.text("UPDATE extraction_job SET source_url = 'redacted' WHERE source_url IS NULL")
+    )
     op.alter_column(_TABLE_NAME, "source_url", existing_type=sa.Text(), nullable=False)
     op.create_check_constraint(
         _SOURCE_URL_LENGTH_CONSTRAINT,
