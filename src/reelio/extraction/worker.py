@@ -21,6 +21,7 @@ from reelio.extraction.jobs import (
     RunningSourceJob,
     RunningTranscriptJob,
 )
+from reelio.extraction.provider_observability import extraction_job_provider_context
 from reelio.extraction.response_mapper import (
     map_extraction_response,
     map_transcript_extraction_response,
@@ -227,13 +228,14 @@ class ExtractionJobWorker:
         job: RunningExtractionJob,
     ) -> ExtractResponse | TranscriptExtractResponse:
         """Dispatch one running input variant to its matching pipeline method."""
-        if isinstance(job, RunningSourceJob):
-            return map_extraction_response(await self._pipeline.run(job.source_url, job.market))
-        if isinstance(job, RunningTranscriptJob):
-            return map_transcript_extraction_response(
-                await self._pipeline.run_transcript(job.transcript, job.market)
-            )
-        raise ExtractionJobStateError("Unsupported active Extraction Job input")
+        with extraction_job_provider_context(job.job_id):
+            if isinstance(job, RunningSourceJob):
+                return map_extraction_response(await self._pipeline.run(job.source_url, job.market))
+            if isinstance(job, RunningTranscriptJob):
+                return map_transcript_extraction_response(
+                    await self._pipeline.run_transcript(job.transcript, job.market)
+                )
+            raise ExtractionJobStateError("Unsupported active Extraction Job input")
 
     async def _handle_extraction_failure(
         self,

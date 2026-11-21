@@ -1718,10 +1718,11 @@ async def test_text_submission_never_reads_or_writes_interpretation_entries() ->
         await cache.aclose()
 
 
-def test_deepseek_provider_constructor_uses_configured_client_options(
+async def test_deepseek_provider_constructor_uses_configured_client_options(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Build one DeepSeek client with the configured request options and retries."""
+    """Build one DeepSeek client with the configured safe request observer."""
     fake_client = _FakeOpenAIClient(_response())
     client_options: list[dict[str, object]] = []
 
@@ -1730,6 +1731,7 @@ def test_deepseek_provider_constructor_uses_configured_client_options(
         return fake_client
 
     monkeypatch.setattr(deepseek_adapter, "AsyncOpenAI", create_client)
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
 
     provider = create_deepseek_provider(
         _deepseek_settings(
@@ -1740,14 +1742,21 @@ def test_deepseek_provider_constructor_uses_configured_client_options(
     )
 
     assert provider.provider_name is LLMProvider.DEEPSEEK
-    assert client_options == [
-        {
-            "api_key": "test-key",
-            "base_url": "https://deepseek.test",
-            "timeout": 12.5,
-            "max_retries": 3,
-        }
-    ]
+    http_client = client_options[0].pop("http_client")
+    assert isinstance(http_client, httpx.AsyncClient)
+    try:
+        await http_client.event_hooks["request"][0](httpx.Request("GET", "https://provider.test"))
+        assert caplog.records[-1].__dict__["provider"] == "deepseek"
+        assert client_options == [
+            {
+                "api_key": "test-key",
+                "base_url": "https://deepseek.test",
+                "timeout": 12.5,
+                "max_retries": 3,
+            }
+        ]
+    finally:
+        await http_client.aclose()
 
 
 async def test_deepseek_adapter_sends_json_options_and_closes_client() -> None:

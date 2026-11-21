@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from typing import cast
 
+import httpx
 from openai import APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -12,6 +13,7 @@ from reelio.extraction.exceptions import (
     RetryableMentionInterpretationError,
     is_retryable_provider_status,
 )
+from reelio.extraction.provider_observability import ProviderRequestObserver
 from reelio.extraction.services.interpretation.config import (
     DeepSeekConfig,
     LLMProvider,
@@ -97,10 +99,12 @@ def create_deepseek_provider(settings: DeepSeekConfig) -> DeepSeekProvider:
     Returns:
         DeepSeekProvider: Provider adapter owning one asynchronous client.
     """
+    http_client = httpx.AsyncClient(event_hooks=ProviderRequestObserver("deepseek").event_hooks)
     client = AsyncOpenAI(
         api_key=settings.api_key.get_secret_value(),
         base_url=settings.base_url,
         timeout=settings.request_timeout_seconds,
         max_retries=settings.max_retries,
+        http_client=http_client,
     )
     return DeepSeekProvider(client, settings)

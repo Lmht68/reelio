@@ -1,5 +1,6 @@
 """OpenAI Responses adapter contract tests."""
 
+import logging
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import cast
@@ -76,10 +77,11 @@ def _status_error(status_code: int) -> APIStatusError:
     )
 
 
-def test_openai_provider_constructor_uses_configured_client_options(
+async def test_openai_provider_constructor_uses_configured_client_options(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Build one OpenAI client with the configured credential, timeout, and retries."""
+    """Build one OpenAI client with the configured safe request observer."""
     fake_client = _FakeOpenAIClient(_FakeResponses())
     client_options: list[dict[str, object]] = []
 
@@ -88,6 +90,7 @@ def test_openai_provider_constructor_uses_configured_client_options(
         return fake_client
 
     monkeypatch.setattr(openai_adapter, "AsyncOpenAI", create_client)
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
 
     provider = create_openai_provider(
         _settings(
@@ -97,14 +100,21 @@ def test_openai_provider_constructor_uses_configured_client_options(
     )
 
     assert provider.provider_name is LLMProvider.OPENAI
-    assert client_options == [
-        {
-            "api_key": "test-key",
-            "base_url": "https://api.openai.com/v1",
-            "timeout": 12.5,
-            "max_retries": 3,
-        }
-    ]
+    http_client = client_options[0].pop("http_client")
+    assert isinstance(http_client, httpx.AsyncClient)
+    try:
+        await http_client.event_hooks["request"][0](httpx.Request("GET", "https://provider.test"))
+        assert caplog.records[-1].__dict__["provider"] == "openai"
+        assert client_options == [
+            {
+                "api_key": "test-key",
+                "base_url": "https://api.openai.com/v1",
+                "timeout": 12.5,
+                "max_retries": 3,
+            }
+        ]
+    finally:
+        await http_client.aclose()
 
 
 async def test_openai_adapter_sends_strict_responses_request_and_closes_client() -> None:

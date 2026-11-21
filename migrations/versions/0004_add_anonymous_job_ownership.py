@@ -8,7 +8,8 @@ Create Date: 2026-11-14
 
 import secrets
 from collections.abc import Sequence
-from uuid import uuid4
+from typing import cast
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from alembic import op
@@ -42,7 +43,10 @@ def upgrade() -> None:
         sa.column("idempotency_key", postgresql.UUID(as_uuid=True)),
     )
     connection = op.get_bind()
-    job_ids = connection.scalars(sa.select(extraction_job.c.job_id)).all()
+    job_ids = cast(
+        list[UUID],
+        connection.scalars(sa.select(extraction_job.c.job_id)).all(),
+    )
     for job_id in job_ids:
         connection.execute(
             extraction_job.update()

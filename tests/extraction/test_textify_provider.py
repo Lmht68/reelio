@@ -1,6 +1,7 @@
 """Textify source-and-transcript provider HTTP contract tests."""
 
 import json
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -9,8 +10,9 @@ from uuid import uuid4
 import httpx
 import pytest
 
+import reelio.extraction.services.textify as textify_adapter
 from reelio.cache import DisabledCache
-from reelio.extraction.coordination import TextifyCoordination
+from reelio.extraction.coordination import CoordinationConfig, TextifyCoordination
 from reelio.extraction.exceptions import (
     RetryableTranscriptionError,
     TranscriptionError,
@@ -343,3 +345,42 @@ async def test_provider_marks_exhausted_transport_failures_retryable() -> None:
 async def _no_wait(seconds: float) -> None:
     """Accept expected zero-length Textify polling delays in provider tests."""
     assert seconds == 0
+
+
+async def test_factory_builds_textify_provider_with_observed_owned_client(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Build one Textify provider with an observed client and closable repository."""
+    repository = _CoordinationRepository()
+
+    async def create_coordination(_: CoordinationConfig) -> _CoordinationRepository:
+        return repository
+
+    monkeypatch.setattr(
+        textify_adapter,
+        "create_postgres_textify_coordination",
+        create_coordination,
+    )
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
+    coordination_settings = cast(Callable[..., CoordinationConfig], CoordinationConfig)(
+        _env_file=None,
+        database_url="postgresql+asyncpg://user:password@localhost/reelio",
+        hmac_secret="test-hmac-secret",
+    )
+    provider = await textify_adapter.create_textify_source_transcript_provider(
+        _textify_settings(),
+        coordination_settings,
+        DisabledCache(),
+    )
+
+    try:
+        await provider._client.event_hooks["request"][0](
+            httpx.Request("GET", "https://provider.test")
+        )
+        assert caplog.records[-1].__dict__["provider"] == "textify"
+    finally:
+        await provider.aclose()
+
+    assert provider._client.is_closed is True
+    assert repository.closed is True

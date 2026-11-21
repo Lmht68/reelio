@@ -41,6 +41,7 @@ from reelio.extraction.exceptions import (
     is_retryable_provider_status,
 )
 from reelio.extraction.market import SpotifyMarket
+from reelio.extraction.provider_observability import ProviderRequestObserver
 from reelio.extraction.services.catalog.config import SpotifyConfig
 from reelio.extraction.services.catalog.types import (
     AlbumCandidate,
@@ -832,6 +833,7 @@ def create_spotify_catalog(settings: SpotifyConfig, cache: AsyncCache) -> Spotif
         base_url=f"{settings.base_url}/",
         headers={"accept": "application/json"},
         timeout=settings.request_timeout_seconds,
+        event_hooks=ProviderRequestObserver("spotify").event_hooks,
     )
     return SpotifyCatalog(client, settings, cache)
 

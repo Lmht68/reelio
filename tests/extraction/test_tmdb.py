@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from typing import cast
 
@@ -1129,13 +1130,21 @@ async def test_resolver_aborts_grouped_resolution_without_partial_results() -> N
     await resolver.aclose()
 
 
-async def test_factory_builds_closable_tmdb_resolver() -> None:
-    """Build the production resolver from validated TMDB settings."""
+async def test_factory_builds_closable_tmdb_resolver(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Build one resolver with an owned TMDB request observer."""
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
     resolver = create_tmdb_screen_work_resolver(_settings(), DisabledCache())
 
     assert isinstance(resolver, TMDBScreenWorkResolver)
-
-    await resolver.aclose()
+    try:
+        await resolver._client.event_hooks["request"][0](
+            httpx.Request("GET", "https://provider.test")
+        )
+        assert caplog.records[-1].__dict__["provider"] == "tmdb"
+    finally:
+        await resolver.aclose()
 
 
 async def test_resolver_waits_for_every_strict_resolution_before_fuzzy_fallback() -> None:

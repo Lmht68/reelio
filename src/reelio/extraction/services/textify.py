@@ -45,6 +45,10 @@ from reelio.extraction.exceptions import (
     TranscriptionUnavailableError,
     UnsupportedPlatformError,
 )
+from reelio.extraction.provider_observability import (
+    ProviderRequestObserver,
+    provider_job_log_fields,
+)
 from reelio.extraction.types import (
     Platform,
     Source,
@@ -1105,6 +1109,7 @@ def _log_adapter_event(reason: str, code: _TextifyErrorCode | None = None) -> No
         "operation": "textify_adapter",
         "stage": "transcription",
         "reason": reason,
+        **provider_job_log_fields(),
     }
     if code is not None:
         extra["code"] = code
@@ -1169,6 +1174,7 @@ async def create_textify_source_transcript_provider(
             headers={"Accept": "application/json"},
             timeout=textify_settings.request_timeout_seconds,
             follow_redirects=False,
+            event_hooks=ProviderRequestObserver("textify").event_hooks,
         )
     except BaseException:
         await coordination_repository.aclose()

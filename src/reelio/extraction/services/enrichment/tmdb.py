@@ -28,6 +28,7 @@ from reelio.extraction.exceptions import (
     RetryableEnrichmentError,
     is_retryable_provider_status,
 )
+from reelio.extraction.provider_observability import ProviderRequestObserver
 from reelio.extraction.services.enrichment.config import TMDBConfig
 from reelio.extraction.types import (
     EnrichedMovie,
@@ -1284,6 +1285,7 @@ def create_tmdb_screen_work_resolver(
             "accept": "application/json",
         },
         timeout=settings.request_timeout_seconds,
+        event_hooks=ProviderRequestObserver("tmdb").event_hooks,
     )
     return TMDBScreenWorkResolver(client, settings.image_base_url, cache)
 

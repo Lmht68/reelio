@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from typing import cast
 
+import httpx
 from openai import APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 from openai.types.responses import ResponseInputParam, ResponseTextConfigParam
 from openai.types.shared_params import Reasoning
@@ -13,6 +14,7 @@ from reelio.extraction.exceptions import (
     RetryableMentionInterpretationError,
     is_retryable_provider_status,
 )
+from reelio.extraction.provider_observability import ProviderRequestObserver
 from reelio.extraction.services.interpretation.config import LLMProvider, OpenAIConfig
 from reelio.extraction.services.interpretation.messages import (
     PROVIDER_ERROR_MESSAGE,
@@ -112,10 +114,12 @@ def create_openai_provider(settings: OpenAIConfig) -> OpenAIProvider:
     Returns:
         OpenAIProvider: Provider adapter owning one asynchronous client.
     """
+    http_client = httpx.AsyncClient(event_hooks=ProviderRequestObserver("openai").event_hooks)
     client = AsyncOpenAI(
         api_key=settings.api_key.get_secret_value(),
         base_url=_OFFICIAL_BASE_URL,
         timeout=settings.request_timeout_seconds,
         max_retries=settings.max_retries,
+        http_client=http_client,
     )
     return OpenAIProvider(client, settings)

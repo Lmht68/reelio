@@ -1,6 +1,7 @@
 """Open Library Book Work resolver contract tests."""
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import date
 from typing import cast
@@ -3228,9 +3229,11 @@ async def test_resolver_aclose_cancels_pending_producer_and_closes_transport() -
     await resolver.aclose()
 
 
-async def test_factory_configures_identifying_contact_and_owned_client() -> None:
-    """Build one client with the configured endpoint, timeout, and User-Agent."""
-
+async def test_factory_configures_identifying_contact_and_owned_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Build one observed client with configured endpoint, timeout, and User-Agent."""
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
     resolver = create_open_library_book_resolver(
         _settings(base_url="https://catalog.example", request_timeout_seconds=4.5),
         DisabledCache(),
@@ -3239,4 +3242,10 @@ async def test_factory_configures_identifying_contact_and_owned_client() -> None
     assert str(resolver._client.base_url) == "https://catalog.example/"
     assert resolver._client.headers["User-Agent"] == "Reelio (catalog-contact@example.invalid)"
     assert resolver._client.timeout.connect == 4.5
-    await resolver.aclose()
+    try:
+        await resolver._client.event_hooks["request"][0](
+            httpx.Request("GET", "https://provider.test")
+        )
+        assert caplog.records[-1].__dict__["provider"] == "open_library"
+    finally:
+        await resolver.aclose()

@@ -107,20 +107,34 @@ When strict Textify readiness is intentionally unnecessary, request Textify's `/
 
 ### Live deployment verification
 
-The opt-in live harness requires an isolated running Reelio and Textify stack, fresh exact URLs, and a sufficiently long uncached restart source to create a deterministic active-job window.
-Keep the source URLs private.
-Configure `REELIO_LIVE_SOURCE_URL`, `REELIO_LIVE_RESTART_SOURCE_URL`, and `REELIO_LIVE_TEXTIFY_PROJECT_DIRECTORY` without echoing them.
-`REELIO_LIVE_BASE_URL` and `REELIO_LIVE_TEXTIFY_BASE_URL` default to Reelio and Textify loopback URLs.
+Run this opt-in smoke only when authorized to spend real provider quota and hard-restart services in a dedicated Reelio and Textify deployment.
+It recreates only the deployment's disposable Reelio Redis service, restarts the Reelio API, and sends `SIGKILL` to worker PID 1 so Docker must restart the same worker container and its lease reclaim must finish the two admitted jobs.
+Do not use a shared, production, or otherwise non-disposable deployment.
+
+Set the opt-in switch and five nonblank live settings explicitly.
+Enter each approved public source URL with `read -rs` so the shell does not echo it.
+Keep both source URLs private.
 
 ```shell
-export REELIO_LIVE_SOURCE_URL='https://public-source.example/unique-cache-source'
-export REELIO_LIVE_RESTART_SOURCE_URL='https://public-source.example/unique-restart-source'
+export REELIO_LIVE_PROVIDER_SMOKE=1
+export REELIO_LIVE_BASE_URL=http://127.0.0.1:8181
+export REELIO_LIVE_TEXTIFY_BASE_URL=http://127.0.0.1:8182
 export REELIO_LIVE_TEXTIFY_PROJECT_DIRECTORY=/path/to/textify/backend
-uv run --locked pytest -m live tests/test_live_compose.py
+read -rs -p 'First approved public source URL: ' REELIO_LIVE_SOURCE_URL_1
+printf '\n'
+export REELIO_LIVE_SOURCE_URL_1
+read -rs -p 'Second approved public source URL: ' REELIO_LIVE_SOURCE_URL_2
+printf '\n'
+export REELIO_LIVE_SOURCE_URL_2
+uv run --locked pytest -m live tests/test_live_compose.py --log-cli-level=INFO
 ```
 
-The harness checks the deployed topology, worker-to-Textify private connectivity, one unchanged public extraction contract, exact-URL cache reuse while Textify API is stopped, and PostgreSQL-backed resumption after a Reelio API restart.
-If the restart source finishes before the API restart, use a longer fresh captionless source instead of treating a completed cache hit as resumption.
+Use two fresh uncached sources with distinct Screen Work, Music, and Book Work mentions, and enough runtime for both jobs to be running together.
+The harness validates the public job contract through `POST /api/extraction-jobs` and `GET /api/extraction-jobs/{job_id}`, provider dispatch/cache evidence, retry timing, cache reuse, and recovery after both restarts.
+Its telemetry contains allowlisted provider names, counts, response-status buckets, and timings only.
+It never prints source URLs, transcripts, credentials, capability links, provider request or response bodies, cookies, cache keys, raw worker logs, or full environments.
+Cleanup deletes only the four UUIDs admitted by this invocation and waits for the corresponding Reelio coordination count to return to its baseline.
+It does not stop either deployment, clear provider records, clear Textify jobs, purge Redis after setup, or delete cache entries.
 
 ### Shutdown and rollback
 

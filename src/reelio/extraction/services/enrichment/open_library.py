@@ -31,6 +31,7 @@ from reelio.extraction.exceptions import (
     RetryableCatalogProviderError,
     is_retryable_provider_status,
 )
+from reelio.extraction.provider_observability import ProviderRequestObserver
 from reelio.extraction.services.enrichment.config import OpenLibraryConfig
 from reelio.extraction.types import (
     BookEdition,
@@ -976,6 +977,7 @@ def create_open_library_book_resolver(
         base_url=f"{settings.base_url}/",
         headers={"User-Agent": f"Reelio ({settings.contact_email})"},
         timeout=settings.request_timeout_seconds,
+        event_hooks=ProviderRequestObserver("open_library").event_hooks,
     )
     return OpenLibraryBookResolver(client, settings, cache)
 

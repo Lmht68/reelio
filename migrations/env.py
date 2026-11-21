@@ -1,6 +1,8 @@
 """Alembic environment for durable Reelio PostgreSQL resources."""
 
 import asyncio
+from collections.abc import Callable
+from typing import cast
 
 from alembic import context
 from sqlalchemy import pool
@@ -19,7 +21,8 @@ def _configured_database_url() -> str:
     Returns:
         The configured PostgreSQL asyncpg URL.
     """
-    return DatabaseConfig().database_url.get_secret_value()
+    database_config = cast(Callable[[], DatabaseConfig], DatabaseConfig)()
+    return database_config.database_url.get_secret_value()
 
 
 def run_migrations_offline() -> None:

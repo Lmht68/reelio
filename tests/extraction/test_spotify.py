@@ -1,5 +1,6 @@
 """Spotify catalog boundary contract tests."""
 
+import logging
 from collections.abc import Callable
 from typing import cast
 
@@ -15,7 +16,10 @@ from reelio.extraction.exceptions import (
 )
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.services.catalog.config import SpotifyConfig
-from reelio.extraction.services.catalog.spotify import SpotifyCatalog
+from reelio.extraction.services.catalog.spotify import (
+    SpotifyCatalog,
+    create_spotify_catalog,
+)
 from tests.cache.fakes import FakeRedis, ManualClock
 
 _MARKET = SpotifyMarket("JP")
@@ -938,3 +942,19 @@ async def test_catalog_rejects_non_ascii_release_date_digits() -> None:
         await catalog.search_tracks("Kiki", _MARKET)
 
     await catalog.aclose()
+
+
+async def test_factory_builds_an_observed_spotify_catalog(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Build one catalog with an owned Spotify request observer."""
+    caplog.set_level(logging.INFO, logger="reelio.extraction.provider_observability")
+    catalog = create_spotify_catalog(_settings(), DisabledCache())
+
+    try:
+        await catalog._client.event_hooks["request"][0](
+            httpx.Request("GET", "https://provider.test")
+        )
+        assert caplog.records[-1].__dict__["provider"] == "spotify"
+    finally:
+        await catalog.aclose()

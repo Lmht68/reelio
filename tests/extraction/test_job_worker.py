@@ -22,6 +22,7 @@ from reelio.extraction.jobs import (
     SucceededExtractionJob,
 )
 from reelio.extraction.market import SpotifyMarket
+from reelio.extraction.provider_observability import provider_job_log_fields
 from reelio.extraction.types import (
     BookResults,
     ExtractionResults,
@@ -380,6 +381,36 @@ class _ThreeJobBlockingPipeline(_RecordingPipeline):
         return self._result
 
 
+class _ProviderContextRecordingPipeline(_RecordingPipeline):
+    """Block two Source executions while recording inherited provider job contexts."""
+
+    def __init__(self, result: PipelineResult) -> None:
+        """Initialize one deterministic concurrent context recording pipeline."""
+        super().__init__(result)
+        self.contexts: list[tuple[str | None, str | None]] = []
+        self.both_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run(
+        self,
+        url: str,
+        market: SpotifyMarket | None = None,
+    ) -> PipelineResult:
+        """Record this task and a child task before waiting for test release."""
+        self.calls.append((url, market))
+        task_context = provider_job_log_fields().get("job_id")
+        child_context = await asyncio.create_task(self._child_context())
+        self.contexts.append((task_context, child_context))
+        if len(self.contexts) == 2:
+            self.both_started.set()
+        await self.release.wait()
+        return self._result
+
+    async def _child_context(self) -> str | None:
+        """Return the inherited provider context from one pipeline child task."""
+        return provider_job_log_fields().get("job_id")
+
+
 @pytest.mark.parametrize("concurrency", [0, -1])
 def test_worker_rejects_nonpositive_concurrency(concurrency: int) -> None:
     """Require a positive worker slot count."""
@@ -455,6 +486,32 @@ async def test_run_until_idle_uses_two_slots_then_claims_the_third_job() -> None
     for job_id in job_ids:
         completed_job = await store.get_for_owner(job_id, _OWNER_DIGEST)
         assert isinstance(completed_job, SucceededExtractionJob)
+
+
+async def test_worker_scopes_concurrent_provider_contexts_to_each_job_task() -> None:
+    """Bind each concurrent pipeline task and its children to its own durable job."""
+    job_ids = (
+        UUID("00000000-0000-4000-8000-000000000001"),
+        UUID("00000000-0000-4000-8000-000000000002"),
+    )
+    store = InMemoryExtractionJobStore(uuid_factory=iter(job_ids).__next__)
+    for number in range(1, 3):
+        await store.admit_source(
+            f"https://www.youtube.com/watch?v=context-{number}",
+            None,
+            _OWNER_DIGEST,
+            UUID(f"10000000-0000-4000-8000-{number:012d}"),
+        )
+    pipeline = _ProviderContextRecordingPipeline(_pipeline_result(SpotifyMarket("US")))
+    worker = ExtractionJobWorker(store, pipeline)
+
+    worker_run = asyncio.create_task(worker.run_until_idle())
+    await pipeline.both_started.wait()
+
+    assert set(pipeline.contexts) == {(str(job_id), str(job_id)) for job_id in job_ids}
+    pipeline.release.set()
+    assert await worker_run == 2
+    assert provider_job_log_fields() == {}
 
 
 async def test_run_forever_claims_work_admitted_after_the_worker_becomes_idle() -> None:
