@@ -1,7 +1,7 @@
-"""Domain exceptions and HTTP error handlers for extraction."""
+"""Domain exceptions and generic HTTP error handling for extraction."""
 
 import logging
-from typing import ClassVar, cast
+from typing import ClassVar
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -16,14 +16,11 @@ class ExtractionError(Exception):
     """Base class for errors raised by the extraction pipeline.
 
     Attributes:
-        code: Stable machine-readable error code for the API response.
-        status_code: HTTP status code associated with the error.
-        retry_after_seconds: Optional client retry delay included in ``Retry-After``.
+        code: Stable machine-readable error code persisted by the worker.
+        retryable: Whether the worker retries the failed execution attempt.
     """
 
     code: ClassVar[str]
-    status_code: ClassVar[int]
-    retry_after_seconds: ClassVar[int | None] = None
     retryable: ClassVar[bool] = False
 
 
@@ -43,7 +40,6 @@ class InvalidSourceError(ExtractionError):
     """Indicate that the submitted source URL is invalid."""
 
     code = "invalid_source"
-    status_code = 400
     retryable: ClassVar[bool] = False
 
 
@@ -51,7 +47,6 @@ class UnsupportedPlatformError(ExtractionError):
     """Indicate that the source platform is not supported."""
 
     code = "unsupported_platform"
-    status_code = 400
     retryable: ClassVar[bool] = False
 
 
@@ -59,7 +54,6 @@ class SourceUnavailableError(ExtractionError):
     """Indicate that the source cannot be accessed or found."""
 
     code = "source_unavailable"
-    status_code = 404
     retryable: ClassVar[bool] = False
 
 
@@ -67,7 +61,6 @@ class DurationLimitExceededError(ExtractionError):
     """Indicate that the source exceeds the configured duration limit."""
 
     code = "duration_limit_exceeded"
-    status_code = 413
     retryable: ClassVar[bool] = False
 
 
@@ -75,7 +68,6 @@ class InterpretationInputTooLargeError(ExtractionError):
     """Indicate that Interpretation Material exceeds a configured limit."""
 
     code = "interpretation_input_too_large"
-    status_code = 413
     retryable: ClassVar[bool] = False
 
 
@@ -83,7 +75,6 @@ class MetadataProviderError(ExtractionError):
     """Indicate that source metadata could not be retrieved or normalized."""
 
     code = "metadata_provider_failed"
-    status_code = 502
     retryable: ClassVar[bool] = False
 
 
@@ -91,7 +82,6 @@ class TranscriptionError(ExtractionError):
     """Indicate that no transcript could be acquired."""
 
     code = "transcription_failed"
-    status_code = 502
     retryable: ClassVar[bool] = False
 
 
@@ -105,8 +95,6 @@ class TranscriptionUnavailableError(ExtractionError):
     """Indicate temporary Textify capacity, job-store, or coordination unavailability."""
 
     code = "transcription_unavailable"
-    status_code = 503
-    retry_after_seconds = 2
     retryable: ClassVar[bool] = True
 
 
@@ -114,7 +102,6 @@ class MentionInterpretationError(ExtractionError):
     """Indicate that mention interpretation failed."""
 
     code = "mention_interpretation_failed"
-    status_code = 502
     retryable: ClassVar[bool] = False
 
 
@@ -135,7 +122,6 @@ class EnrichmentError(ExtractionError):
     """Indicate that provider enrichment failed."""
 
     code = "enrichment_failed"
-    status_code = 502
     retryable: ClassVar[bool] = False
 
 
@@ -149,7 +135,6 @@ class CatalogProviderError(ExtractionError):
     """Indicate that a core catalog provider request failed."""
 
     code = "catalog_provider_failed"
-    status_code = 502
     retryable: ClassVar[bool] = False
 
 
@@ -163,75 +148,7 @@ class PipelineTimeoutError(ExtractionError):
     """Indicate that an external pipeline operation timed out."""
 
     code = "pipeline_timeout"
-    status_code = 504
     retryable: ClassVar[bool] = True
-
-
-_FAILURE_CONTRACTS = {
-    error_type.code: (error_type.status_code, error_type.retry_after_seconds)
-    for error_type in (
-        InvalidSourceError,
-        UnsupportedPlatformError,
-        SourceUnavailableError,
-        DurationLimitExceededError,
-        InterpretationInputTooLargeError,
-        MetadataProviderError,
-        TranscriptionError,
-        TranscriptionUnavailableError,
-        MentionInterpretationError,
-        InvalidLLMResponseError,
-        EnrichmentError,
-        CatalogProviderError,
-        PipelineTimeoutError,
-    )
-}
-_FAILURE_CONTRACTS[INTERNAL_ERROR_CODE] = (500, None)
-
-
-def extraction_failure_response(error_code: str, error_message: str) -> JSONResponse:
-    """Project a safe stored or direct extraction failure into the public contract.
-
-    Args:
-        error_code: Stable classification recorded by the worker or raised by the pipeline.
-        error_message: Safe detail paired with a recognized classification.
-
-    Returns:
-        The matching public error response, or the generic internal response for an
-        unknown classification.
-    """
-    contract = _FAILURE_CONTRACTS.get(error_code)
-    if contract is None:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error": {
-                    "code": INTERNAL_ERROR_CODE,
-                    "message": INTERNAL_ERROR_MESSAGE,
-                }
-            },
-        )
-    status_code, retry_after_seconds = contract
-    headers = {"Retry-After": str(retry_after_seconds)} if retry_after_seconds is not None else None
-    return JSONResponse(
-        status_code=status_code,
-        content={"error": {"code": error_code, "message": error_message}},
-        headers=headers,
-    )
-
-
-async def extraction_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Convert an extraction domain error into its public error response.
-
-    Args:
-        request: Request that triggered the exception.
-        exc: Exception registered as an ``ExtractionError`` handler.
-
-    Returns:
-        JSONResponse: Error body and status defined by the domain exception.
-    """
-    del request
-    error = cast(ExtractionError, exc)
-    return extraction_failure_response(error.code, str(error))
 
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -253,4 +170,12 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
             "reason": "unexpected_exception",
         },
     )
-    return extraction_failure_response(INTERNAL_ERROR_CODE, INTERNAL_ERROR_MESSAGE)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": INTERNAL_ERROR_CODE,
+                "message": INTERNAL_ERROR_MESSAGE,
+            }
+        },
+    )

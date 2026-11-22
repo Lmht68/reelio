@@ -76,9 +76,6 @@ It joins only the default network and has no provider, cache, coordination, or T
 The single `reelio-worker` process receives coordination, cache, Textify, LLM, and catalog-provider settings and is the only Reelio role attached to `reelio-textify`.
 Compose fixes the worker cache URL to `redis://redis:6379/0` and defaults its Textify origin to `http://textify:8182`.
 
-`REELIO_COMPATIBILITY_CALLER_ALLOWLIST` is an API-only JSON array of non-secret stable labels for temporary synchronous caller inventory.
-For example, `["frontend_legacy","partner_batch"]` allowlists exactly those operational labels.
-An empty array is the safe default and groups every caller as `unidentified`.
 
 Source execution outside containers must instead use host-reachable endpoints, such as `http://127.0.0.1:8182` for Textify and a loopback Redis URL when caching is enabled.
 
@@ -180,8 +177,7 @@ GET /health
 
 ### Durable Extraction Jobs
 
-`POST /api/extraction-jobs` is the recommended API for new callers.
-It admits one Source Extraction Job and returns `202 Accepted`, a `Location` header for its status resource, and an anonymous HttpOnly owner cookie.
+The endpoint admits one Source Extraction Job and returns `202 Accepted`, a `Location` header for its status resource, and an anonymous HttpOnly owner cookie.
 Supply an `Idempotency-Key` UUID for each owner-scoped admission and retain the owner cookie when polling the returned location.
 Admission and status responses use `Cache-Control: no-store`.
 
@@ -203,31 +199,6 @@ Admission capacity and durable-store failures return `503 extraction_capacity_ex
 When a job becomes terminal, Reelio atomically removes its raw Source URL or Transcript input before retaining the public result or error.
 The API provides no list, cancellation, manual-retry, webhook, SSE, or streaming endpoint for Extraction Jobs.
 
-### Synchronous compatibility extraction
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/extractions \
-  -H 'Content-Type: application/json' \
-  -H 'X-Reelio-Compatibility-Caller: frontend_legacy' \
-  -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
-```
-
-`POST /api/extractions` is a deprecated temporary compatibility endpoint for existing synchronous callers.
-It accepts a public video `url` and an optional two-letter Spotify `market`, such as `US` or `JP`.
-The endpoint privately admits one durable Source Extraction Job and waits for its worker-completed terminal result without canceling that work when the caller disconnects.
-It returns the established synchronous response without a job identifier or owner cookie.
-New callers should use the durable Extraction Job workflow above.
-Remove this endpoint only through issue 16 after every known label and the `unidentified` bucket are zero for the deployment's declared observation window.
-
-#### Caller inventory and retirement gate
-
-Inventory every supported synchronous integration before cutover and assign each a non-secret stable label that matches `^[a-z0-9][a-z0-9_-]{0,63}$`.
-Set `REELIO_COMPATIBILITY_CALLER_ALLOWLIST` on the API to a JSON array containing exactly those labels.
-Each integration sends its label in the optional `X-Reelio-Compatibility-Caller` request header.
-Compatibility request logs retain `stage=extraction_compatibility` and add only the safe `caller` field.
-Missing, malformed, and unlisted header values are grouped as `caller=unidentified`; their raw values are never logged.
-Inspect `stage=extraction_compatibility` counts grouped by `caller` for the declared observation window.
-Block endpoint removal while any known caller label or `unidentified` appears in that window.
 
 The response contains:
 

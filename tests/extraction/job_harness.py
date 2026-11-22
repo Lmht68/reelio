@@ -1,16 +1,14 @@
-"""Reusable API-and-worker harness for synchronous extraction compatibility tests."""
+"""Reusable API-and-worker harness for durable Source Extraction Job tests."""
 
-import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 
-from reelio.extraction.compatibility import ExtractionCompatibilityService
 from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.router import get_compatibility_service
 from reelio.extraction.service import ExtractionPipelineProtocol
 from reelio.extraction.worker import ExtractionJobWorker
 from reelio.main import create_app
@@ -42,8 +40,8 @@ class MutableUTCClock:
         self._now += timedelta(seconds=seconds)
 
 
-class ExtractionCompatibilityHarness:
-    """Drive the compatibility endpoint with an independent durable job worker."""
+class ExtractionJobHarness:
+    """Drive durable Source Extraction Job admission, execution, and polling."""
 
     def __init__(
         self,
@@ -51,17 +49,15 @@ class ExtractionCompatibilityHarness:
         *,
         application: FastAPI | None = None,
         active_job_cap: int = 10,
-        auto_run_worker: bool = True,
         clock: MutableUTCClock | None = None,
         store: InMemoryExtractionJobStore | None = None,
     ) -> None:
-        """Initialize one store, coordinator, worker, and HTTP application.
+        """Initialize one store, worker, and HTTP application.
 
         Args:
-            pipeline: Worker-owned extraction pipeline exercised outside the API route.
-            application: Optional application that receives the coordinator override.
+            pipeline: Worker-owned extraction pipeline executed outside API routes.
+            application: Optional application that receives this harness's job store.
             active_job_cap: Maximum concurrently active jobs admitted by the test store.
-            auto_run_worker: Whether each compatibility poll runs worker attempts automatically.
             clock: Shared mutable clock for retry and replacement-worker scenarios.
             store: Shared in-memory store for replacement-worker scenarios.
         """
@@ -72,33 +68,14 @@ class ExtractionCompatibilityHarness:
         )
         self._pipeline = pipeline
         self.worker = ExtractionJobWorker(self.store, pipeline, jitter=lambda: 1.0)
-        self.polling_started = asyncio.Event()
-        self._allow_next_poll = asyncio.Event()
-        self._auto_run_worker = auto_run_worker
-        self.service = ExtractionCompatibilityService(self.store, sleep=self._sleep)
         self.application = application or create_app(job_store_factory=self._job_store_factory)
         self._owns_application = application is None
         self.application.state.extraction_job_store = self.store
-        self.application.dependency_overrides[get_compatibility_service] = lambda: self.service
         self._lifespan_active = False
 
     async def _job_store_factory(self) -> InMemoryExtractionJobStore:
         """Return this harness's store to its application's lifespan."""
         return self.store
-
-    async def _sleep(self, seconds: float) -> None:
-        """Hold the compatibility waiter or execute durable worker attempts.
-
-        Args:
-            seconds: Compatibility polling delay requested by the coordinator.
-        """
-        assert seconds == 1.0
-        self.polling_started.set()
-        if self._auto_run_worker:
-            await self.run_worker_attempts()
-            return
-        await self._allow_next_poll.wait()
-        self._allow_next_poll.clear()
 
     @asynccontextmanager
     async def lifespan(self) -> AsyncIterator[FastAPI]:
@@ -128,42 +105,67 @@ class ExtractionCompatibilityHarness:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             yield client
 
-    async def start_request(
+    async def admit_source(
         self,
         client: AsyncClient,
         source_url: str,
         market: str | None = None,
-    ) -> asyncio.Task[Response]:
-        """Start one compatibility request and wait for its post-admission poll.
+        idempotency_key: UUID | None = None,
+    ) -> Response:
+        """Admit one Source Extraction Job without running its provider work.
 
         Args:
-            client: HTTP client connected to the compatibility application.
-            source_url: Valid Source URL submitted to the endpoint.
+            client: HTTP client connected to the job application.
+            source_url: Valid Source URL submitted to the public admission route.
             market: Optional public Spotify market.
+            idempotency_key: Optional caller-provided idempotency key.
 
         Returns:
-            The pending HTTP request task after durable admission and polling begin.
+            The admission response from the public job route.
         """
         payload = {"url": source_url}
         if market is not None:
             payload["market"] = market
-        request_task = asyncio.create_task(client.post("/api/extractions", json=payload))
-        await asyncio.wait_for(self.polling_started.wait(), timeout=1)
-        return request_task
+        return await client.post(
+            "/api/extraction-jobs",
+            json=payload,
+            headers={"Idempotency-Key": str(idempotency_key or uuid4())},
+        )
 
     async def run_worker_attempts(self) -> None:
-        """Run the worker independently until a terminal response can be observed.
+        """Run the worker until all eligible retry attempts become terminal.
 
         Retries advance beyond the worker's bounded delay before the next pass.
         """
         for _ in range(3):
-            worker_task = asyncio.create_task(self.worker.run_until_idle())
-            await worker_task
+            await self.worker.run_until_idle()
             self.clock.advance(_MAX_RETRY_DELAY_SECONDS + 1)
 
-    def release_waiter(self) -> None:
-        """Allow one manually controlled compatibility polling delay to complete."""
-        self._allow_next_poll.set()
+    async def run_source(
+        self,
+        client: AsyncClient,
+        source_url: str,
+        market: str | None = None,
+        idempotency_key: UUID | None = None,
+    ) -> Response:
+        """Admit, execute, and poll one terminal Source Extraction Job.
+
+        Args:
+            client: HTTP client connected to the job application.
+            source_url: Valid Source URL submitted to the public admission route.
+            market: Optional public Spotify market.
+            idempotency_key: Optional caller-provided idempotency key.
+
+        Returns:
+            The final owner-scoped job status response.
+
+        Raises:
+            AssertionError: If Source Job admission does not return 202 Accepted.
+        """
+        admission = await self.admit_source(client, source_url, market, idempotency_key)
+        assert admission.status_code == 202
+        await self.run_worker_attempts()
+        return await client.get(admission.headers["Location"])
 
     async def aclose(self) -> None:
         """Stop the worker and close its worker-owned extraction pipeline."""
@@ -171,8 +173,7 @@ class ExtractionCompatibilityHarness:
         await self._pipeline.aclose()
 
     def detach(self) -> None:
-        """Remove this harness from an application supplied by a test."""
-        self.application.dependency_overrides.pop(get_compatibility_service, None)
+        """Remove this harness's store from an application supplied by a test."""
         if (
             not self._owns_application
             and getattr(self.application.state, "extraction_job_store", None) is self.store

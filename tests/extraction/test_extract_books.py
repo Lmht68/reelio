@@ -24,8 +24,8 @@ from reelio.extraction.services.interpretation.service import MentionInterpretat
 from reelio.extraction.services.interpretation.types import LLMMessage
 from reelio.extraction.types import Platform, Source, Transcript, TranscriptMethod
 from reelio.main import app
-from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeMusicResolver, FakeScreenWorkResolver
+from tests.extraction.job_harness import ExtractionJobHarness
 
 _CANONICAL_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 _WORK_SEARCH_FIELDS = (
@@ -213,18 +213,15 @@ async def _post_extract(
         ),
         SpotifyMarket("US"),
     )
-    harness = ExtractionCompatibilityHarness(pipeline, application=app)
+    harness = ExtractionJobHarness(pipeline, application=app)
 
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.post(
-                "/api/extractions",
-                json={"url": _CANONICAL_URL, "market": "JP"},
-            )
+            response = await harness.run_source(client, _CANONICAL_URL, "JP")
     finally:
+        await harness.aclose()
         harness.detach()
-        await pipeline.aclose()
     return response, interpretation_provider, http_client
 
 
@@ -278,6 +275,8 @@ async def test_extract_returns_resolved_and_unresolved_exact_book_works() -> Non
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert len(interpretation_provider.calls) == 1
     assert http_client.is_closed is True
     searches = [request for request in requests if request.url.path == "/search.json"]
@@ -286,7 +285,7 @@ async def test_extract_returns_resolved_and_unresolved_exact_book_works() -> Non
         "Unknown Book",
     ]
     assert searches[0].url.params["author"] == "Jane Austen"
-    payload = response.json()
+    payload = terminal_job["result"]
     assert payload["market"] == "JP"
     assert payload["results"]["movies"] == []
     assert payload["results"]["tv_series"] == []
@@ -389,6 +388,8 @@ async def test_extract_resolves_long_ships_subtitle_equivalence_through_http() -
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert len(interpretation_provider.calls) == 1
     assert http_client.is_closed is True
     assert len(requests) == 7
@@ -443,7 +444,7 @@ async def test_extract_resolves_long_ships_subtitle_equivalence_through_http() -
         }
     )
 
-    payload = response.json()
+    payload = terminal_job["result"]
     assert payload["results"]["movies"] == []
     assert payload["results"]["tv_series"] == []
     assert payload["results"]["tracks"] == []
@@ -536,6 +537,8 @@ async def test_extract_resolves_fuzzy_authorful_books_and_leaves_authorless_ambi
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert len(interpretation_provider.calls) == 1
     assert http_client.is_closed is True
     searches = [request for request in requests if request.url.path == "/search.json"]
@@ -545,7 +548,7 @@ async def test_extract_resolves_fuzzy_authorful_books_and_leaves_authorless_ambi
         ("Pride and Prejudce", "Jane Austen"),
         ("Shared Title", None),
     ]
-    payload = response.json()
+    payload = terminal_job["result"]
     assert payload["statistics"]["books"] == {
         "n_mentions": 2,
         "n_resolved": 1,
@@ -600,8 +603,10 @@ async def test_extract_retries_open_library_5xx_before_returning_unresolved_book
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert dispatch_times == pytest.approx([0.0, 1 / 3])
-    assert response.json()["statistics"]["books"] == {
+    assert terminal_job["result"]["statistics"]["books"] == {
         "n_mentions": 1,
         "n_resolved": 0,
         "n_unresolved": 1,
@@ -624,12 +629,12 @@ async def test_extract_maps_open_library_failure_to_catalog_provider_error() -> 
         clock=clock,
     )
 
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "catalog_provider_failed",
-            "message": "Open Library catalog request failed.",
-        }
+    assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "failed"
+    assert terminal_job["error"] == {
+        "code": "catalog_provider_failed",
+        "message": "Open Library catalog request failed.",
     }
     assert len(requests) == 6
     assert http_client.is_closed is True
@@ -648,12 +653,12 @@ async def test_extract_maps_open_library_timeout_to_pipeline_timeout() -> None:
         httpx.MockTransport(handle),
     )
 
-    assert response.status_code == 504
-    assert response.json() == {
-        "error": {
-            "code": "pipeline_timeout",
-            "message": "Open Library catalog request timed out.",
-        }
+    assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "failed"
+    assert terminal_job["error"] == {
+        "code": "pipeline_timeout",
+        "message": "Open Library catalog request timed out.",
     }
     assert len(requests) == 3
     assert http_client.is_closed is True
@@ -768,9 +773,11 @@ async def test_extract_exposes_provider_preferred_editions_independent_of_source
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert len(interpretation_provider.calls) == 1
     assert http_client.is_closed is True
-    payload = response.json()
+    payload = terminal_job["result"]
     assert payload["market"] == "JP"
     assert payload["transcript"]["language"] == "ja"
     first_book = payload["results"]["books"][0]

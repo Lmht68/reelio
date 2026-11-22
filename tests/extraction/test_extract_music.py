@@ -29,8 +29,8 @@ from reelio.extraction.types import (
     TranscriptMethod,
 )
 from reelio.main import app
-from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeBookResolver, FakeScreenWorkResolver
+from tests.extraction.job_harness import ExtractionJobHarness
 
 _CANONICAL_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
@@ -237,18 +237,15 @@ async def _post_extract(
         ),
         SpotifyMarket("US"),
     )
-    harness = ExtractionCompatibilityHarness(pipeline, application=app)
+    harness = ExtractionJobHarness(pipeline, application=app)
 
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.post(
-                "/api/extractions",
-                json={"url": _CANONICAL_URL, "market": "JP"},
-            )
+            response = await harness.run_source(client, _CANONICAL_URL, "JP")
     finally:
+        await harness.aclose()
         harness.detach()
-        await pipeline.aclose()
         await catalog.aclose()
 
     return response, interpretation_provider, http_client
@@ -362,6 +359,8 @@ async def test_extract_resolves_music_through_mocked_spotify_catalog(
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert interpretation_provider.closed is True
     assert http_client.is_closed is True
     assert len(interpretation_provider.calls) == 1
@@ -389,7 +388,7 @@ async def test_extract_resolves_music_through_mocked_spotify_catalog(
         },
     }
 
-    response_body = response.json()
+    response_body = terminal_job["result"]
     assert response_body["market"] == "JP"
     assert response_body["results"]["movies"] == []
     assert response_body["results"]["tv_series"] == []
@@ -759,12 +758,14 @@ async def test_extract_applies_the_bounded_music_resolution_matrix(
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert interpretation_provider.closed is True
     assert http_client.is_closed is True
     assert len(interpretation_provider.calls) == 1
     assert sum(request.method == "POST" for request in requests) == 1
     assert sum(request.method == "GET" for request in requests) == 1
-    result = response.json()["results"][scenario.result_list_key][0]
+    result = terminal_job["result"]["results"][scenario.result_list_key][0]
     assert result[scenario.mention_key] == scenario.mention
     assert result["status"] == scenario.expected_status
     if scenario.expected_spotify_id is None:
@@ -818,12 +819,14 @@ async def _extract_direct_music_release(
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert interpretation_provider.closed is True
     assert http_client.is_closed is True
     assert len(interpretation_provider.calls) == 1
     assert sum(request.method == "POST" for request in requests) == 1
     assert sum(request.method == "GET" for request in requests) == 1
-    result = response.json()["results"]["music_releases"][0]
+    result = terminal_job["result"]["results"]["music_releases"][0]
     assert result["music_release_mention"] == music_release_mention
     return cast(dict[str, object], result)
 
@@ -872,12 +875,14 @@ async def _extract_track_version(
     )
 
     assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
     assert interpretation_provider.closed is True
     assert http_client.is_closed is True
     assert len(interpretation_provider.calls) == 1
     assert sum(request.method == "POST" for request in requests) == 1
     assert sum(request.method == "GET" for request in requests) == 1
-    result = response.json()["results"]["tracks"][0]
+    result = terminal_job["result"]["results"]["tracks"][0]
     assert result["track_mention"] == track_mention
     return cast(dict[str, object], result)
 
@@ -2336,10 +2341,10 @@ async def test_extract_returns_atomic_catalog_failure_without_music_results() ->
 
     assert interpretation_provider.closed is True
     assert http_client.is_closed is True
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "catalog_provider_failed",
-            "message": "Spotify catalog request failed.",
-        }
+    assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "failed"
+    assert terminal_job["error"] == {
+        "code": "catalog_provider_failed",
+        "message": "Spotify catalog request failed.",
     }

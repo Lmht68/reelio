@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -53,8 +53,8 @@ from reelio.extraction.services.textify import (
     TextifySourceTranscriptProvider,
 )
 from reelio.extraction.worker import ExtractionJobWorker
-from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import FakeInterpretationService, FakeResultAggregator
+from tests.extraction.job_harness import ExtractionJobHarness
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 _HMAC_SECRET = "test-coordination-hmac-secret"
@@ -757,7 +757,7 @@ async def _request_public_extraction(
     adapter_log_handler: logging.Handler | None = None,
 ) -> httpx.Response:
     """Exercise one public Extraction request with a separately owned worker."""
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
     adapter_logger = logging.getLogger("reelio.extraction.services.textify")
     if adapter_log_handler is not None:
         adapter_logger.addHandler(adapter_log_handler)
@@ -768,10 +768,26 @@ async def _request_public_extraction(
                 transport=transport,
                 base_url="http://reelio.test",
             ) as client:
-                return await client.post("/api/extractions", json={"url": submitted_url})
+                return await harness.run_source(client, submitted_url)
     finally:
         if adapter_log_handler is not None:
             adapter_logger.removeHandler(adapter_log_handler)
+
+
+def _succeeded_result(response: httpx.Response) -> Any:
+    """Return one successful durable job result after asserting its terminal projection."""
+    assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
+    return terminal_job["result"]
+
+
+def _failed_error(response: httpx.Response) -> Any:
+    """Return one failed durable job error after asserting its terminal projection."""
+    assert response.status_code == 200
+    terminal_job = response.json()
+    assert terminal_job["status"] == "failed"
+    return terminal_job["error"]
 
 
 class _MalformedPollingResponseTransport(httpx.AsyncBaseTransport):
@@ -880,7 +896,7 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
         waits.append(seconds)
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -888,19 +904,17 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            public_response = await client.post(
-                "/api/extractions",
-                json={"url": _SUBMITTED_URL},
-            )
+            public_admission = await harness.admit_source(client, _SUBMITTED_URL)
             transcript_admission = await client.post(
                 "/api/internal/extractions",
                 json={"transcript": "Submitted transcript text."},
                 headers={"Idempotency-Key": str(uuid4())},
             )
-            await harness.worker.run_until_idle()
+            await harness.run_worker_attempts()
+            public_response = await client.get(public_admission.headers["Location"])
             transcript_response = await client.get(transcript_admission.headers["Location"])
-    assert public_response.status_code == 200
-    assert public_response.json()["source"] == {
+    public_result = _succeeded_result(public_response)
+    assert public_result["source"] == {
         "platform": "youtube",
         "video_id": "dQw4w9WgXcQ",
         "url": _SUBMITTED_URL,
@@ -909,14 +923,15 @@ async def test_public_extraction_uses_textify_whisper_and_durable_coordination(
         "channel": "Textify integration channel",
         "duration_seconds": 42,
     }
-    assert public_response.json()["transcript"] == {
+    assert public_result["transcript"] == {
         "method": "whisper",
         "language": "en",
         "text": "Textify integration transcript.",
     }
+    assert public_admission.status_code == 202
     assert transcript_admission.status_code == 202
-    assert transcript_response.status_code == 200
-    assert transcript_response.json()["transcript"] == {
+    transcript_result = _succeeded_result(transcript_response)
+    assert transcript_result["transcript"] == {
         "method": "text_submission",
         "language": "und",
         "text": "Submitted transcript text.",
@@ -972,7 +987,7 @@ async def test_repeated_public_extraction_uses_confirmed_textify_result_cache(
             textify_settings=_textify_settings(result_retention_seconds=120),
             cache=cache,
         )
-        harness = ExtractionCompatibilityHarness(pipeline)
+        harness = ExtractionJobHarness(pipeline)
 
         async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
@@ -980,18 +995,10 @@ async def test_repeated_public_extraction_uses_confirmed_textify_result_cache(
                 transport=transport,
                 base_url="http://reelio.test",
             ) as client:
-                first_response = await client.post(
-                    "/api/extractions",
-                    json={"url": _SUBMITTED_URL},
-                )
-                second_response = await client.post(
-                    "/api/extractions",
-                    json={"url": _SUBMITTED_URL},
-                )
+                first_response = await harness.run_source(client, _SUBMITTED_URL)
+                second_response = await harness.run_source(client, _SUBMITTED_URL)
 
-        assert first_response.status_code == 200
-        assert second_response.status_code == 200
-        assert second_response.json() == first_response.json()
+        assert _succeeded_result(first_response) == _succeeded_result(second_response)
         assert await observer.exists(cache_key) == 1
         physical_ttl_milliseconds = await observer.pttl(cache_key)
         assert 119_000 <= physical_ttl_milliseconds <= 120_000
@@ -1018,7 +1025,7 @@ async def test_public_extraction_preserves_textify_youtube_captions(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1026,10 +1033,9 @@ async def test_public_extraction_preserves_textify_youtube_captions(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+            response = await harness.run_source(client, _SUBMITTED_URL)
 
-    assert response.status_code == 200
-    assert response.json()["transcript"]["method"] == "youtube_captions"
+    assert _succeeded_result(response)["transcript"]["method"] == "youtube_captions"
     assert server.request_paths == [
         "/api/v1/transcription-jobs",
         server.capability_links[0],
@@ -1061,8 +1067,8 @@ async def test_concurrent_public_extractions_share_one_textify_job(
         server,
         sleeper,
     )
-    first_harness = ExtractionCompatibilityHarness(first_pipeline)
-    second_harness = ExtractionCompatibilityHarness(second_pipeline)
+    first_harness = ExtractionJobHarness(first_pipeline)
+    second_harness = ExtractionJobHarness(second_pipeline)
 
     async with (
         first_harness.lifespan() as first_application,
@@ -1080,13 +1086,22 @@ async def test_concurrent_public_extractions_share_one_textify_job(
                 base_url="http://reelio.test",
             ) as second_client,
         ):
+            first_admission, second_admission = await asyncio.gather(
+                first_harness.admit_source(first_client, _SUBMITTED_URL),
+                second_harness.admit_source(second_client, _SUBMITTED_URL),
+            )
+            assert first_admission.status_code == second_admission.status_code == 202
+            await asyncio.gather(
+                first_harness.run_worker_attempts(),
+                second_harness.run_worker_attempts(),
+            )
             first_response, second_response = await asyncio.gather(
-                first_client.post("/api/extractions", json={"url": _SUBMITTED_URL}),
-                second_client.post("/api/extractions", json={"url": _SUBMITTED_URL}),
+                first_client.get(first_admission.headers["Location"]),
+                second_client.get(second_admission.headers["Location"]),
             )
 
-    assert first_response.status_code == 200
-    assert second_response.status_code == 200
+    _succeeded_result(first_response)
+    _succeeded_result(second_response)
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
     _, idempotency_key, capability_link = stored_coordinations[0]
@@ -1116,7 +1131,7 @@ async def test_ambiguous_admission_retries_the_durable_textify_identity(
         sleeper,
         lost_response_transport,
     )
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1124,12 +1139,9 @@ async def test_ambiguous_admission_retries_the_durable_textify_identity(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            response = await client.post(
-                "/api/extractions",
-                json={"url": _SUBMITTED_URL},
-            )
+            response = await harness.run_source(client, _SUBMITTED_URL)
 
-    assert response.status_code == 200
+    _succeeded_result(response)
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
     _, idempotency_key, capability_link = stored_coordinations[0]
@@ -1142,78 +1154,6 @@ async def test_ambiguous_admission_retries_the_durable_textify_identity(
     assert server.admission_body_bytes[0] == server.admission_body_bytes[1]
     assert server.idempotency_keys == [str(idempotency_key)] * 2
     assert server.job_count == 1
-    assert server.cancellation_paths == []
-
-
-async def test_worker_restart_after_request_cancellation_resumes_the_active_textify_job(
-    migrated_coordination_database: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep a cancelled compatibility wait separate from durable worker execution."""
-    monkeypatch.setattr(app_settings, "environment", Environment.LOCAL)
-    server = _TextifyContractServer("faster_whisper", active_polls=1)
-    first_poll_sleep_started = asyncio.Event()
-
-    async def blocking_sleeper(seconds: float) -> None:
-        assert seconds == 0
-        first_poll_sleep_started.set()
-        await asyncio.Event().wait()
-
-    first_pipeline = await _create_pipeline(
-        migrated_coordination_database,
-        server,
-        blocking_sleeper,
-    )
-    first_harness = ExtractionCompatibilityHarness(first_pipeline, auto_run_worker=False)
-
-    async with first_harness.lifespan() as application:
-        transport = httpx.ASGITransport(app=application)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://reelio.test",
-        ) as client:
-            request = await first_harness.start_request(client, _SUBMITTED_URL)
-            request.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await request
-
-            worker_task = asyncio.create_task(first_harness.worker.run_until_idle())
-            await first_poll_sleep_started.wait()
-            stored_coordinations = await _stored_coordinations(migrated_coordination_database)
-            assert len(stored_coordinations) == 1
-            assert stored_coordinations[0][2] == server.capability_links[0]
-            await first_harness.worker.shutdown()
-            assert await worker_task == 0
-
-    resumed_waits: list[float] = []
-
-    async def resumed_sleeper(seconds: float) -> None:
-        resumed_waits.append(seconds)
-
-    resumed_pipeline = await _create_pipeline(
-        migrated_coordination_database,
-        server,
-        resumed_sleeper,
-    )
-    resumed_harness = ExtractionCompatibilityHarness(
-        resumed_pipeline,
-        clock=first_harness.clock,
-        store=first_harness.store,
-    )
-    try:
-        assert await resumed_harness.worker.run_until_idle() == 1
-    finally:
-        await resumed_harness.aclose()
-
-    assert resumed_waits == [0]
-    assert server.inspection_statuses == ["processing", "finished"]
-    assert server.request_paths == [
-        "/api/v1/transcription-jobs",
-        server.capability_links[0],
-        server.capability_links[0],
-    ]
-    assert server.job_count == 1
-    assert len(server.idempotency_keys) == 1
     assert server.cancellation_paths == []
 
 
@@ -1322,7 +1262,7 @@ async def test_distinct_exact_urls_receive_distinct_textify_coordination_identit
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1330,21 +1270,15 @@ async def test_distinct_exact_urls_receive_distinct_textify_coordination_identit
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            first_response = await client.post(
-                "/api/extractions",
-                json={"url": _SUBMITTED_URL},
-            )
-            second_response = await client.post(
-                "/api/extractions",
-                json={"url": shared_source_url},
-            )
+            first_response = await harness.run_source(client, _SUBMITTED_URL)
+            second_response = await harness.run_source(client, shared_source_url)
 
-    assert first_response.status_code == 200
-    assert second_response.status_code == 200
-    assert first_response.json()["source"]["platform"] == "youtube"
-    assert second_response.json()["source"]["platform"] == "youtube"
-    assert first_response.json()["source"]["video_id"] == "dQw4w9WgXcQ"
-    assert second_response.json()["source"]["video_id"] == "dQw4w9WgXcQ"
+    first_result = _succeeded_result(first_response)
+    second_result = _succeeded_result(second_response)
+    assert first_result["source"]["platform"] == "youtube"
+    assert second_result["source"]["platform"] == "youtube"
+    assert first_result["source"]["video_id"] == "dQw4w9WgXcQ"
+    assert second_result["source"]["video_id"] == "dQw4w9WgXcQ"
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 2
     expected_identities = {
@@ -1389,7 +1323,7 @@ async def test_distinct_exact_urls_create_independent_textify_result_cache_entri
             sleeper,
             cache=cache,
         )
-        harness = ExtractionCompatibilityHarness(pipeline)
+        harness = ExtractionJobHarness(pipeline)
 
         async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
@@ -1397,27 +1331,13 @@ async def test_distinct_exact_urls_create_independent_textify_result_cache_entri
                 transport=transport,
                 base_url="http://reelio.test",
             ) as client:
-                first_response = await client.post(
-                    "/api/extractions",
-                    json={"url": _SUBMITTED_URL},
-                )
-                second_response = await client.post(
-                    "/api/extractions",
-                    json={"url": shared_source_url},
-                )
-                first_repeat_response = await client.post(
-                    "/api/extractions",
-                    json={"url": _SUBMITTED_URL},
-                )
-                second_repeat_response = await client.post(
-                    "/api/extractions",
-                    json={"url": shared_source_url},
-                )
+                first_response = await harness.run_source(client, _SUBMITTED_URL)
+                second_response = await harness.run_source(client, shared_source_url)
+                first_repeat_response = await harness.run_source(client, _SUBMITTED_URL)
+                second_repeat_response = await harness.run_source(client, shared_source_url)
 
-        assert first_response.status_code == 200
-        assert second_response.status_code == 200
-        assert first_repeat_response.json() == first_response.json()
-        assert second_repeat_response.json() == second_response.json()
+        assert _succeeded_result(first_repeat_response) == _succeeded_result(first_response)
+        assert _succeeded_result(second_repeat_response) == _succeeded_result(second_response)
         assert first_cache_key != second_cache_key
         assert await observer.exists(first_cache_key, second_cache_key) == 2
         assert server.job_count == 2
@@ -1449,7 +1369,7 @@ async def test_active_textify_coordination_has_no_result_cache_until_completion(
     )
     processing_wait_started = asyncio.Event()
     release_processing_wait = asyncio.Event()
-    request_task: asyncio.Task[httpx.Response] | None = None
+    request_task: asyncio.Task[None] | None = None
 
     async def sleeper(seconds: float) -> None:
         if seconds == 0:
@@ -1465,7 +1385,7 @@ async def test_active_textify_coordination_has_no_result_cache_until_completion(
             sleeper,
             cache=cache,
         )
-        harness = ExtractionCompatibilityHarness(pipeline)
+        harness = ExtractionJobHarness(pipeline)
 
         async with harness.lifespan() as application:
             transport = httpx.ASGITransport(app=application)
@@ -1473,9 +1393,9 @@ async def test_active_textify_coordination_has_no_result_cache_until_completion(
                 transport=transport,
                 base_url="http://reelio.test",
             ) as client:
-                request_task = asyncio.create_task(
-                    client.post("/api/extractions", json={"url": _SUBMITTED_URL})
-                )
+                admission = await harness.admit_source(client, _SUBMITTED_URL)
+                assert admission.status_code == 202
+                request_task = asyncio.create_task(harness.run_worker_attempts())
                 await asyncio.wait_for(processing_wait_started.wait(), timeout=1)
                 stored_coordinations = await _stored_coordinations(migrated_coordination_database)
                 assert len(stored_coordinations) == 1
@@ -1483,9 +1403,10 @@ async def test_active_textify_coordination_has_no_result_cache_until_completion(
                 assert await observer.exists(cache_key) == 0
 
                 release_processing_wait.set()
-                response = await request_task
+                await request_task
+                response = await client.get(admission.headers["Location"])
 
-        assert response.status_code == 200
+        _succeeded_result(response)
         assert await observer.exists(cache_key) == 1
         assert await _stored_coordinations(migrated_coordination_database) == []
     finally:
@@ -1526,7 +1447,7 @@ async def test_terminal_textify_outcomes_do_not_create_result_cache_entries(
         )
         response = await _request_public_extraction(pipeline)
 
-        assert response.status_code == 502
+        _failed_error(response)
         assert await observer.exists(cache_key) == 0
         assert await _stored_coordinations(migrated_coordination_database) == []
     finally:
@@ -1560,7 +1481,7 @@ async def test_malformed_textify_response_does_not_create_result_cache_entry(
         )
         response = await _request_public_extraction(pipeline)
 
-        assert response.status_code == 502
+        _failed_error(response)
         assert await observer.exists(cache_key) == 0
         assert len(await _stored_coordinations(migrated_coordination_database)) == 1
     finally:
@@ -1603,7 +1524,7 @@ async def test_redis_cache_failures_keep_coordination_for_a_healthy_resume(
         )
         first_response = await _request_public_extraction(failed_persistence_pipeline)
 
-        assert first_response.status_code == 200
+        _succeeded_result(first_response)
         first_coordination = await _stored_coordinations(migrated_coordination_database)
         assert len(first_coordination) == 1
         assert first_coordination[0][2] == server.capability_links[0]
@@ -1617,8 +1538,7 @@ async def test_redis_cache_failures_keep_coordination_for_a_healthy_resume(
         )
         second_response = await _request_public_extraction(resumed_pipeline)
 
-        assert second_response.status_code == 200
-        assert second_response.json() == first_response.json()
+        assert _succeeded_result(second_response) == _succeeded_result(first_response)
         assert server.job_count == 1
         assert len(server.idempotency_keys) == 1
         assert await observer.exists(cache_key) == 1
@@ -1664,7 +1584,7 @@ async def test_confirmed_cache_fill_precedes_recoverable_coordination_cleanup_fa
         )
         first_response = await _request_public_extraction(failed_cleanup_pipeline)
 
-        assert first_response.status_code == 200
+        _succeeded_result(first_response)
         assert events == ["cache_fill_confirmed"]
         assert await observer.exists(cache_key) == 1
         preserved_coordination = await _stored_coordinations(migrated_coordination_database)
@@ -1678,8 +1598,7 @@ async def test_confirmed_cache_fill_precedes_recoverable_coordination_cleanup_fa
         )
         second_response = await _request_public_extraction(resumed_pipeline)
 
-        assert second_response.status_code == 200
-        assert second_response.json() == first_response.json()
+        assert _succeeded_result(second_response) == _succeeded_result(first_response)
         assert server.request_paths == [
             "/api/v1/transcription-jobs",
             server.capability_links[0],
@@ -1708,7 +1627,7 @@ async def test_public_extraction_retires_terminal_textify_coordination(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1716,19 +1635,16 @@ async def test_public_extraction_retires_terminal_textify_coordination(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            first_response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+            first_response = await harness.run_source(client, _SUBMITTED_URL)
             stored_after_terminal = await _stored_coordinations(migrated_coordination_database)
-            second_response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+            second_response = await harness.run_source(client, _SUBMITTED_URL)
 
-    assert first_response.status_code == 502
-    assert first_response.json() == {
-        "error": {
-            "code": "transcription_failed",
-            "message": "Transcript is unavailable for this video.",
-        }
+    assert _failed_error(first_response) == {
+        "code": "transcription_failed",
+        "message": "Transcript is unavailable for this video.",
     }
     assert stored_after_terminal == []
-    assert second_response.status_code == 200
+    _succeeded_result(second_response)
     assert server.job_count == 2
     assert len(server.idempotency_keys) == 2
     assert UUID(server.idempotency_keys[0]).version == 4
@@ -1749,7 +1665,7 @@ async def test_public_extraction_retires_stale_capability_without_resubmitting(
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1757,23 +1673,16 @@ async def test_public_extraction_retires_stale_capability_without_resubmitting(
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            stale_response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+            stale_response = await harness.run_source(client, _SUBMITTED_URL)
             stored_after_stale_response = await _stored_coordinations(
                 migrated_coordination_database
             )
             first_capability_link = server.capability_links[0]
-            replacement_response = await client.post(
-                "/api/extractions",
-                json={"url": _SUBMITTED_URL},
-            )
+            replacement_response = await harness.run_source(client, _SUBMITTED_URL)
 
-    assert stale_response.status_code == 503
-    assert stale_response.headers["Retry-After"] == "2"
-    assert stale_response.json() == {
-        "error": {
-            "code": "transcription_unavailable",
-            "message": "Transcription is temporarily unavailable.",
-        }
+    assert _failed_error(stale_response) == {
+        "code": "transcription_unavailable",
+        "message": "Transcription is temporarily unavailable.",
     }
     assert stored_after_stale_response == []
     assert server.request_paths[:2] == [
@@ -1783,7 +1692,7 @@ async def test_public_extraction_retires_stale_capability_without_resubmitting(
     assert server.admission_bodies[:1] == [
         {"url": _SUBMITTED_URL, "exclude": ["transcript.segments"]}
     ]
-    assert replacement_response.status_code == 200
+    _succeeded_result(replacement_response)
     assert server.job_count == 2
     assert len(server.idempotency_keys) == 2
     assert UUID(server.idempotency_keys[0]).version == 4
@@ -1866,7 +1775,7 @@ async def test_public_extraction_replaces_expired_matching_coordination_after_bo
     )
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
 
     async with harness.lifespan() as application:
         transport = httpx.ASGITransport(app=application)
@@ -1874,7 +1783,7 @@ async def test_public_extraction_replaces_expired_matching_coordination_after_bo
             transport=transport,
             base_url="http://reelio.test",
         ) as client:
-            response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+            response = await harness.run_source(client, _SUBMITTED_URL)
 
     verification_engine = create_async_engine(migrated_coordination_database)
     try:
@@ -1901,7 +1810,7 @@ async def test_public_extraction_replaces_expired_matching_coordination_after_bo
         await verification_engine.dispose()
 
     replacement_idempotency_key, replacement_created_at, replacement_expires_at = replacement
-    assert response.status_code == 200
+    _succeeded_result(response)
     assert expired_count == 1
     assert replacement_idempotency_key != stale_idempotency_key
     assert replacement_idempotency_key.version == 4
@@ -1920,7 +1829,7 @@ async def test_public_extraction_returns_unavailable_before_textify_when_postgre
         assert seconds == 0
 
     pipeline = await _create_pipeline(migrated_coordination_database, server, sleeper)
-    harness = ExtractionCompatibilityHarness(pipeline)
+    harness = ExtractionJobHarness(pipeline)
     application = harness.application
     coordination_url = make_url(migrated_coordination_database)
     database_name = coordination_url.database
@@ -1946,17 +1855,13 @@ async def test_public_extraction_returns_unavailable_before_textify_when_postgre
                 transport=transport,
                 base_url="http://reelio.test",
             ) as client:
-                response = await client.post("/api/extractions", json={"url": _SUBMITTED_URL})
+                response = await harness.run_source(client, _SUBMITTED_URL)
     finally:
         await admin_engine.dispose()
 
-    assert response.status_code == 503
-    assert response.headers["Retry-After"] == "2"
-    assert response.json() == {
-        "error": {
-            "code": "transcription_unavailable",
-            "message": "Transcription is temporarily unavailable.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_unavailable",
+        "message": "Transcription is temporarily unavailable.",
     }
     assert server.request_paths == []
     assert server.idempotency_keys == []
@@ -1986,7 +1891,7 @@ async def test_public_extraction_recovers_admission_capacity_within_budget(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 200
+    _succeeded_result(response)
     assert clock.waits == [2.0, 3.0, 0.0]
     assert (
         server.admission_bodies == [{"url": _SUBMITTED_URL, "exclude": ["transcript.segments"]}] * 3
@@ -2022,13 +1927,9 @@ async def test_public_extraction_stops_capacity_retry_before_budget_overrun(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 503
-    assert response.headers["Retry-After"] == "2"
-    assert response.json() == {
-        "error": {
-            "code": "transcription_unavailable",
-            "message": "Transcription is temporarily unavailable.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_unavailable",
+        "message": "Transcription is temporarily unavailable.",
     }
     assert clock.waits == []
     assert server.job_count == 0
@@ -2038,16 +1939,15 @@ async def test_public_extraction_stops_capacity_retry_before_budget_overrun(
 
 
 @pytest.mark.parametrize(
-    ("error_type", "expected_status", "expected_code"),
+    ("error_type", "expected_code"),
     [
-        (httpx.ReadTimeout, 504, "pipeline_timeout"),
-        (httpx.ConnectError, 502, "transcription_failed"),
+        (httpx.ReadTimeout, "pipeline_timeout"),
+        (httpx.ConnectError, "transcription_failed"),
     ],
 )
 async def test_public_extraction_preserves_pending_admission_after_transport_exhaustion(
     migrated_coordination_database: str,
     error_type: type[httpx.TransportError],
-    expected_status: int,
     expected_code: str,
 ) -> None:
     """Keep pending coordination after exhausted Textify communication retries."""
@@ -2064,8 +1964,7 @@ async def test_public_extraction_preserves_pending_admission_after_transport_exh
 
     failed_response = await _request_public_extraction(failing_pipeline)
 
-    assert failed_response.status_code == expected_status
-    assert failed_response.json()["error"]["code"] == expected_code
+    assert _failed_error(failed_response)["code"] == expected_code
     assert clock.waits == [1.0, 1.0]
     pending_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(pending_coordinations) == 1
@@ -2080,7 +1979,7 @@ async def test_public_extraction_preserves_pending_admission_after_transport_exh
     )
     recovery_response = await _request_public_extraction(recovery_pipeline)
 
-    assert recovery_response.status_code == 200
+    _succeeded_result(recovery_response)
     recovered_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert recovered_coordinations[0][:2] == pending_coordinations[0][:2]
     assert recovered_coordinations[0][2] == server.capability_links[0]
@@ -2104,8 +2003,7 @@ async def test_public_extraction_recovers_after_polling_job_store_outage(
 
     outage_response = await _request_public_extraction(first_pipeline)
 
-    assert outage_response.status_code == 503
-    assert outage_response.headers["Retry-After"] == "2"
+    _failed_error(outage_response)
     accepted_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(accepted_coordinations) == 1
     assert accepted_coordinations[0][2] == server.capability_links[0]
@@ -2119,7 +2017,7 @@ async def test_public_extraction_recovers_after_polling_job_store_outage(
     )
     recovery_response = await _request_public_extraction(recovery_pipeline)
 
-    assert recovery_response.status_code == 200
+    _succeeded_result(recovery_response)
     assert await _stored_coordinations(migrated_coordination_database) == (accepted_coordinations)
     assert server.job_count == 1
     assert len(server.idempotency_keys) == 1
@@ -2145,105 +2043,90 @@ async def test_public_extraction_waits_for_reachable_job_beyond_transport_budget
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 200
+    _succeeded_result(response)
     assert clock.now == 31.0
     assert clock.waits == [0.0, *([1.0] * 31)]
     assert server.inspection_statuses == ["processing"] * 31 + ["finished"]
 
 
 @pytest.mark.parametrize(
-    ("provider_code", "expected_status", "expected_code", "expected_message"),
+    ("provider_code", "expected_code", "expected_message"),
     [
-        ("invalid_url", 400, "invalid_source", "Invalid source URL."),
-        ("unsupported_media", 400, "invalid_source", "Invalid source URL."),
+        ("invalid_url", "invalid_source", "Invalid source URL."),
+        ("unsupported_media", "invalid_source", "Invalid source URL."),
         (
             "unsupported_platform",
-            400,
             "unsupported_platform",
             "Only YouTube, Instagram, Facebook, TikTok, and X URLs are supported.",
         ),
-        ("unsupported_content", 404, "source_unavailable", "Source is unavailable."),
+        ("unsupported_content", "source_unavailable", "Source is unavailable."),
         (
             "video_too_long",
-            413,
             "duration_limit_exceeded",
             "Video exceeds the configured duration limit.",
         ),
         (
             "invalid_media_duration",
-            502,
             "metadata_provider_failed",
             "Unable to retrieve source metadata.",
         ),
         (
             "metadata_retrieval_failed",
-            502,
             "metadata_provider_failed",
             "Unable to retrieve source metadata.",
         ),
         (
             "audio_download_failed",
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             "no_usable_transcript",
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             "transcription_failed",
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             "worker_interrupted",
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             "internal_error",
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             "metadata_timeout",
-            504,
             "pipeline_timeout",
             "Source metadata acquisition timed out.",
         ),
         (
             "queue_timeout",
-            504,
             "pipeline_timeout",
             "Transcript acquisition timed out.",
         ),
         (
             "audio_download_timeout",
-            504,
             "pipeline_timeout",
             "Transcript acquisition timed out.",
         ),
         (
             "transcription_timeout",
-            504,
             "pipeline_timeout",
             "Transcript acquisition timed out.",
         ),
         (
             "transcription_capacity_exceeded",
-            503,
             "transcription_unavailable",
             "Transcription is temporarily unavailable.",
         ),
         (
             "job_store_unavailable",
-            503,
             "transcription_unavailable",
             "Transcription is temporarily unavailable.",
         ),
@@ -2252,7 +2135,6 @@ async def test_public_extraction_waits_for_reachable_job_beyond_transport_budget
 async def test_public_extraction_maps_terminal_textify_error_codes(
     migrated_coordination_database: str,
     provider_code: str,
-    expected_status: int,
     expected_code: str,
     expected_message: str,
 ) -> None:
@@ -2274,55 +2156,44 @@ async def test_public_extraction_maps_terminal_textify_error_codes(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == expected_status
-    assert response.json() == {
-        "error": {
-            "code": expected_code,
-            "message": expected_message,
-        }
+    assert _failed_error(response) == {
+        "code": expected_code,
+        "message": expected_message,
     }
-    if expected_status == 503:
-        assert response.headers["Retry-After"] == "2"
     assert private_provider_message not in response.text
     assert await _stored_coordinations(migrated_coordination_database) == []
 
 
 @pytest.mark.parametrize(
-    ("provider_error", "expected_status", "expected_code", "expected_message"),
+    ("provider_error", "expected_code", "expected_message"),
     [
         (
             _TextifyHttpError(400, "invalid_url"),
-            400,
             "invalid_source",
             "Invalid source URL.",
         ),
         (
             _TextifyHttpError(400, "unsupported_platform"),
-            400,
             "unsupported_platform",
             "Only YouTube, Instagram, Facebook, TikTok, and X URLs are supported.",
         ),
         (
             _TextifyHttpError(503, "job_store_unavailable"),
-            503,
             "transcription_unavailable",
             "Transcription is temporarily unavailable.",
         ),
         (
             _TextifyHttpError(422, "invalid_request"),
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             _TextifyHttpError(409, "idempotency_conflict"),
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
         (
             _TextifyHttpError(500, "internal_error"),
-            502,
             "transcription_failed",
             "Transcript is unavailable for this video.",
         ),
@@ -2331,7 +2202,6 @@ async def test_public_extraction_maps_terminal_textify_error_codes(
 async def test_public_extraction_maps_documented_admission_errors(
     migrated_coordination_database: str,
     provider_error: _TextifyHttpError,
-    expected_status: int,
     expected_code: str,
     expected_message: str,
 ) -> None:
@@ -2350,16 +2220,11 @@ async def test_public_extraction_maps_documented_admission_errors(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == expected_status
-    assert response.json() == {
-        "error": {
-            "code": expected_code,
-            "message": expected_message,
-        }
+    assert _failed_error(response) == {
+        "code": expected_code,
+        "message": expected_message,
     }
     assert provider_error.message not in response.text
-    if expected_status == 503:
-        assert response.headers["Retry-After"] == "2"
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
     assert stored_coordinations[0][2] is None
@@ -2391,12 +2256,9 @@ async def test_public_extraction_keeps_accepted_coordination_for_polling_failure
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "transcription_failed",
-            "message": "Transcript is unavailable for this video.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_failed",
+        "message": "Transcript is unavailable for this video.",
     }
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
@@ -2433,12 +2295,9 @@ async def test_public_extraction_rejects_malformed_textify_lifecycle_responses(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "transcription_failed",
-            "message": "Transcript is unavailable for this video.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_failed",
+        "message": "Transcript is unavailable for this video.",
     }
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
@@ -2461,12 +2320,9 @@ async def test_public_extraction_rejects_malformed_textify_json(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "transcription_failed",
-            "message": "Transcript is unavailable for this video.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_failed",
+        "message": "Transcript is unavailable for this video.",
     }
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
@@ -2492,8 +2348,7 @@ async def test_public_extraction_rejects_invalid_terminal_error_context(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 502
-    assert response.json()["error"]["code"] == "transcription_failed"
+    assert _failed_error(response)["code"] == "transcription_failed"
     stored_coordinations = await _stored_coordinations(migrated_coordination_database)
     assert len(stored_coordinations) == 1
     assert stored_coordinations[0][2] == server.capability_links[0]
@@ -2517,9 +2372,9 @@ async def test_public_extraction_ignores_additive_textify_response_fields(
 
     response = await _request_public_extraction(pipeline)
 
-    assert response.status_code == 200
-    assert response.json()["source"]["url"] == _SUBMITTED_URL
-    assert response.json()["transcript"] == {
+    response_result = _succeeded_result(response)
+    assert response_result["source"]["url"] == _SUBMITTED_URL
+    assert response_result["transcript"] == {
         "method": "whisper",
         "language": "en",
         "text": "Textify integration transcript.",
@@ -2574,12 +2429,9 @@ async def test_public_extraction_excludes_private_textify_data_from_errors_and_l
         adapter_log_handler=caplog.handler,
     )
 
-    assert response.status_code == 502
-    assert response.json() == {
-        "error": {
-            "code": "transcription_failed",
-            "message": "Transcript is unavailable for this video.",
-        }
+    assert _failed_error(response) == {
+        "code": "transcription_failed",
+        "message": "Transcript is unavailable for this video.",
     }
     adapter_records = [
         record for record in caplog.records if record.name == "reelio.extraction.services.textify"

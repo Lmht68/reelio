@@ -1,33 +1,12 @@
-"""HTTP contract tests for the extraction endpoint."""
+"""HTTP contracts for durable Source Extraction Job execution."""
 
-import json
 from collections.abc import Callable, Iterator, Sequence
 from typing import cast
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from httpx import AsyncClient
 
-from reelio.extraction.exceptions import (
-    CatalogProviderError,
-    DurationLimitExceededError,
-    EnrichmentError,
-    ExtractionError,
-    InterpretationInputTooLargeError,
-    InvalidLLMResponseError,
-    InvalidSourceError,
-    MentionInterpretationError,
-    MetadataProviderError,
-    PipelineTimeoutError,
-    RetryableCatalogProviderError,
-    RetryableEnrichmentError,
-    RetryableMentionInterpretationError,
-    RetryableTranscriptionError,
-    SourceUnavailableError,
-    TranscriptionError,
-    TranscriptionUnavailableError,
-    UnsupportedPlatformError,
-)
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.schemas import ExtractResponse
 from reelio.extraction.service import ExtractionPipeline, ExtractionPipelineProtocol
@@ -73,46 +52,24 @@ from reelio.extraction.types import (
     TVSeriesResult,
 )
 from reelio.main import app
-from tests.extraction.compatibility_harness import ExtractionCompatibilityHarness
 from tests.extraction.fakes import (
     FakeInterpretationService as _FakeInterpretationService,
 )
 from tests.extraction.fakes import FakeResultAggregator as _FakeResultAggregator
+from tests.extraction.job_harness import ExtractionJobHarness
 
-_INSTALLED_HARNESSES: list[ExtractionCompatibilityHarness] = []
+_INSTALLED_HARNESSES: list[ExtractionJobHarness] = []
 
 
 @pytest.fixture(autouse=True)
 def clear_dependency_overrides() -> Iterator[None]:
-    """Clear compatibility harnesses before and after every extraction test."""
+    """Clear Source Job harnesses before and after every extraction test."""
     app.dependency_overrides.clear()
     yield
     for harness in _INSTALLED_HARNESSES:
         harness.detach()
     _INSTALLED_HARNESSES.clear()
     app.dependency_overrides.clear()
-
-
-class _RaisingPipeline:
-    def __init__(self, exception: Exception) -> None:
-        self._exception = exception
-
-    async def run(
-        self,
-        url: str,
-        market: SpotifyMarket | None = None,
-    ) -> PipelineResult:
-        raise self._exception
-
-    async def run_transcript(
-        self,
-        transcript_text: str,
-        market: SpotifyMarket | None = None,
-    ) -> TranscriptPipelineResult:
-        raise self._exception
-
-    async def aclose(self) -> None:
-        return None
 
 
 _VIDEO_ID = "dQw4w9WgXcQ"
@@ -382,9 +339,13 @@ def _pipeline(
     )
 
 
-def _install_pipeline(application: FastAPI, pipeline: ExtractionPipelineProtocol) -> None:
-    harness = ExtractionCompatibilityHarness(pipeline, application=application)
+def _install_pipeline(
+    application: FastAPI,
+    pipeline: ExtractionPipelineProtocol,
+) -> ExtractionJobHarness:
+    harness = ExtractionJobHarness(pipeline, application=application)
     _INSTALLED_HARNESSES.append(harness)
+    return harness
 
 
 async def test_extract_returns_resolved_and_unresolved_screen_work_and_music_results(
@@ -528,15 +489,14 @@ async def test_extract_returns_resolved_and_unresolved_screen_work_and_music_res
         book_mentions=interpreted_books,
         book_results=resolved_books,
     )
-    _install_pipeline(app, pipeline)
+    harness = _install_pipeline(app, pipeline)
 
-    response = await client.post(
-        "/api/extractions",
-        json={"url": _CANONICAL_URL},
-    )
+    response = await harness.run_source(client, _CANONICAL_URL)
 
     assert response.status_code == 200
-    payload = ExtractResponse.model_validate(response.json())
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
+    payload = ExtractResponse.model_validate(terminal_job["result"])
     assert payload.source.platform == "youtube"
     assert payload.source.video_id == _VIDEO_ID
     assert payload.source.url == _CANONICAL_URL
@@ -549,7 +509,7 @@ async def test_extract_returns_resolved_and_unresolved_screen_work_and_music_res
     assert payload.transcript.method == "youtube_captions"
     assert payload.transcript.text == "Router caption text."
 
-    raw_response = response.json()
+    raw_response = terminal_job["result"]
     assert list(raw_response) == ["market", "source", "transcript", "statistics", "results"]
     raw_statistics = raw_response["statistics"]
     assert raw_statistics == {
@@ -825,12 +785,14 @@ async def test_extract_groups_screen_work_results(
         ),
     )
     pipeline = _pipeline(source_transcript_provider, mentions)
-    _install_pipeline(app, pipeline)
+    harness = _install_pipeline(app, pipeline)
 
-    response = await client.post("/api/extractions", json={"url": _CANONICAL_URL})
+    response = await harness.run_source(client, _CANONICAL_URL)
 
     assert response.status_code == 200
-    results = response.json()["results"]
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
+    results = terminal_job["result"]["results"]
     assert set(results) == {"movies", "tv_series", "tracks", "music_releases", "books"}
     assert [item["movie_mention"]["title"] for item in results["movies"]] == expected_movies
     assert [
@@ -901,12 +863,14 @@ async def test_social_sources_serialize_unchanged_response_schema(
         ),
     )
     pipeline = _pipeline(source_transcript_provider)
-    _install_pipeline(app, pipeline)
+    harness = _install_pipeline(app, pipeline)
 
-    response = await client.post("/api/extractions", json={"url": submitted_url})
+    response = await harness.run_source(client, submitted_url)
 
     assert response.status_code == 200
-    payload = ExtractResponse.model_validate(response.json())
+    terminal_job = response.json()
+    assert terminal_job["status"] == "succeeded"
+    payload = ExtractResponse.model_validate(terminal_job["result"])
     assert payload.source.platform == platform
     assert payload.source.video_id == video_id
     assert payload.source.url == canonical_url
@@ -917,770 +881,6 @@ async def test_social_sources_serialize_unchanged_response_schema(
     assert payload.transcript.method == "whisper"
     assert payload.transcript.text == "Social router speech."
     assert source_transcript_provider.calls == [submitted_url]
-
-
-@pytest.mark.parametrize(
-    ("exception", "expected_status", "expected_code", "expected_retryable"),
-    [
-        (InvalidSourceError("invalid source"), 400, "invalid_source", False),
-        (
-            UnsupportedPlatformError("unsupported platform"),
-            400,
-            "unsupported_platform",
-            False,
-        ),
-        (SourceUnavailableError("source unavailable"), 404, "source_unavailable", False),
-        (
-            DurationLimitExceededError("duration limit exceeded"),
-            413,
-            "duration_limit_exceeded",
-            False,
-        ),
-        (
-            InterpretationInputTooLargeError("interpretation input too large"),
-            413,
-            "interpretation_input_too_large",
-            False,
-        ),
-        (
-            MetadataProviderError("Unable to retrieve YouTube metadata."),
-            502,
-            "metadata_provider_failed",
-            False,
-        ),
-        (TranscriptionError("transcription failed"), 502, "transcription_failed", False),
-        (
-            RetryableTranscriptionError("transcription failed"),
-            502,
-            "transcription_failed",
-            True,
-        ),
-        (
-            MentionInterpretationError("mention interpretation failed"),
-            502,
-            "mention_interpretation_failed",
-            False,
-        ),
-        (
-            RetryableMentionInterpretationError("mention interpretation failed"),
-            502,
-            "mention_interpretation_failed",
-            True,
-        ),
-        (
-            InvalidLLMResponseError("invalid provider response"),
-            502,
-            "invalid_llm_response",
-            False,
-        ),
-        (EnrichmentError("enrichment failed"), 502, "enrichment_failed", False),
-        (RetryableEnrichmentError("enrichment failed"), 502, "enrichment_failed", True),
-        (
-            CatalogProviderError("Spotify catalog request failed."),
-            502,
-            "catalog_provider_failed",
-            False,
-        ),
-        (
-            RetryableCatalogProviderError("Spotify catalog request failed."),
-            502,
-            "catalog_provider_failed",
-            True,
-        ),
-        (PipelineTimeoutError("pipeline timed out"), 504, "pipeline_timeout", True),
-        (
-            TranscriptionUnavailableError("Transcription is temporarily unavailable."),
-            503,
-            "transcription_unavailable",
-            True,
-        ),
-    ],
-)
-async def test_extraction_errors_map_to_contract(
-    client: AsyncClient,
-    exception: ExtractionError,
-    expected_status: int,
-    expected_code: str,
-    expected_retryable: bool,
-) -> None:
-    """Map every extraction domain error to its stable HTTP contract."""
-    _install_pipeline(app, _RaisingPipeline(exception))
-
-    response = await client.post(
-        "/api/extractions",
-        json={"url": "https://www.youtube.com/watch?v=anything"},
-    )
-
-    assert response.status_code == expected_status
-    assert response.json() == {"error": {"code": expected_code, "message": str(exception)}}
-    assert exception.retryable is expected_retryable
-
-
-async def test_temporary_transcription_unavailability_includes_retry_after(
-    client: AsyncClient,
-) -> None:
-    """Return the fixed public retry instruction for temporary transcription loss."""
-    _install_pipeline(
-        app,
-        _RaisingPipeline(
-            TranscriptionUnavailableError("Transcription is temporarily unavailable.")
-        ),
-    )
-
-    response = await client.post(
-        "/api/extractions",
-        json={"url": "https://www.youtube.com/watch?v=anything"},
-    )
-
-    assert response.status_code == 503
-    assert response.headers["Retry-After"] == "2"
-    assert response.json() == {
-        "error": {
-            "code": "transcription_unavailable",
-            "message": "Transcription is temporarily unavailable.",
-        }
-    }
-
-
-@pytest.mark.parametrize("payload", [{}, {"url": 123}, {"url": ""}])
-async def test_malformed_requests_keep_fastapi_422_contract(
-    client: AsyncClient,
-    payload: dict[str, object],
-) -> None:
-    """Keep FastAPI validation responses for malformed request bodies."""
-    _install_pipeline(app, _RaisingPipeline(RuntimeError("unused")))
-    response = await client.post("/api/extractions", json=payload)
-
-    assert response.status_code == 422
-    assert "detail" in response.json()
-
-
-async def test_unhandled_failures_do_not_leak_internals() -> None:
-    """Return a generic 500 response when the pipeline raises unexpectedly."""
-    _install_pipeline(
-        app,
-        _RaisingPipeline(RuntimeError("sensitive database path /var/reelio/secret.db")),
-    )
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post(
-            "/api/extractions",
-            json={"url": "https://www.youtube.com/watch?v=anything"},
-        )
-
-    assert response.status_code == 500
-    assert response.json() == {
-        "error": {
-            "code": "internal_error",
-            "message": "An unexpected error occurred.",
-        }
-    }
-    assert "sensitive database path" not in response.text
-
-
-async def test_extract_is_documented_in_openapi(client: AsyncClient) -> None:
-    """Document result statistics, grouped Music and Book resolution, and failures."""
-    response = await client.get("/openapi.json")
-
-    assert response.status_code == 200
-    document = response.json()
-    operation = document["paths"]["/api/extractions"]["post"]
-    responses = operation["responses"]
-    description = operation["description"]
-    assert (
-        "Textify backs Source inspection and Transcript acquisition; callers still receive "
-        "Reelio's synchronous response and Reelio-owned errors." in description
-    )
-    assert "offset zero and limit three" in description
-    assert "first ordered Artist Credit only" in description
-    assert "at least one Artist Credit matches any Mention Artist Credit" in description
-    assert "exact title equality across every artist-eligible Candidate" in description
-    assert "before reusing the same bounded artist-eligible Candidate sequence" in description
-    assert "Equivalent Track Versions" in description
-    assert "complete trailing remaster and bonus designations" in description
-    assert "release-only Track variants" in description
-    assert "explicit Music Release context" in description
-    assert "attached Album title that is exact or equivalent" in description
-    assert "without release context, the attached Album does not constrain matching" in description
-    assert "same bounded artist-eligible Candidate sequence" in description
-    assert "without another Spotify search" in description
-    assert "right to left" in description
-    assert "parentheses, brackets, a spaced hyphen, or colon" in description
-    assert "album or single Candidates" in description
-    assert "blocked trailing segments" in description
-    assert "ordinary Resolved Result" in description
-    assert "Release year does not participate in retrieval or Candidate verification" in description
-    assert "identity verification" in description
-    assert "null edition, cover_url, and cover_edition_id" in description
-    assert "Result has book set to null" in description
-    assert "fuzzy" not in description.lower()
-    assert "90 percent" not in description.lower()
-    assert "every ordered Artist Credit" not in description
-    assert "release year must match" not in description.lower()
-    assert {"200", "400", "404", "413", "500", "502", "503", "504", "422"} <= set(responses)
-    for status_code in ("400", "404", "413", "500", "502", "503", "504"):
-        schema = responses[status_code]["content"]["application/json"]["schema"]
-        assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
-    retry_after_header = responses["503"]["headers"]["Retry-After"]
-    assert retry_after_header["schema"] == {"type": "integer"}
-    assert "catalog_provider_failed" in responses["502"]["description"]
-    assert "Open Library catalog request failed." in responses["502"]["description"]
-    assert (
-        "Source or Transcript provider transport or contract failure"
-        in responses["502"]["description"]
-    )
-    assert (
-        "Source-and-Transcript acquisition or durable coordination is temporarily unavailable"
-        in responses["503"]["description"]
-    )
-    assert (
-        "exhausted Source-and-Transcript provider transport retries"
-        in responses["504"]["description"]
-    )
-    serialized_operation = json.dumps(operation)
-    for excluded_term in (
-        "capability",
-        "idempotency",
-        "/api/v1/transcription-jobs",
-        "job-store",
-    ):
-        assert excluded_term not in serialized_operation
-    assert "Open Library catalog request timed out." in responses["504"]["description"]
-
-    request_schema = operation["requestBody"]["content"]["application/json"]["schema"]
-    assert request_schema == {"$ref": "#/components/schemas/ExtractRequest"}
-    schemas = document["components"]["schemas"]
-    extract_request = schemas["ExtractRequest"]
-    assert extract_request["required"] == ["url"]
-    request_market = extract_request["properties"]["market"]
-    assert request_market["examples"] == ["US", "JP"]
-    assert request_market["anyOf"][0]["pattern"] == "^[A-Z]{2}$"
-    source_properties = schemas["SourceModel"]["properties"]
-    assert {
-        "platform",
-        "video_id",
-        "url",
-        "title",
-        "description",
-        "channel",
-        "duration_seconds",
-    } <= set(source_properties)
-    response_schema = responses["200"]["content"]["application/json"]["schema"]
-    assert response_schema == {"$ref": "#/components/schemas/ExtractResponse"}
-
-    example = responses["200"]["content"]["application/json"]["example"]
-    assert example["market"] == "US"
-    assert example["statistics"] == {
-        "movies": {"n_mentions": 2, "n_resolved": 1, "n_unresolved": 1},
-        "tv_series": {"n_mentions": 2, "n_resolved": 1, "n_unresolved": 1},
-        "tracks": {"n_mentions": 2, "n_resolved": 1, "n_unresolved": 1},
-        "music_releases": {"n_mentions": 2, "n_resolved": 1, "n_unresolved": 1},
-        "books": {"n_mentions": 2, "n_resolved": 1, "n_unresolved": 1},
-    }
-    assert set(example["results"]) == {
-        "movies",
-        "tv_series",
-        "tracks",
-        "music_releases",
-        "books",
-    }
-    resolved_tv_series_example = example["results"]["tv_series"][0]
-    assert resolved_tv_series_example["status"] == "resolved"
-    assert set(resolved_tv_series_example["tv_series"]) == {
-        "title",
-        "first_air_year",
-        "last_air_year",
-        "cast",
-        "creators",
-        "description",
-        "poster_url",
-        "tmdb_id",
-        "tmdb_url",
-        "imdb_id",
-        "imdb_url",
-        "tmdb_score",
-    }
-    unresolved_tv_series_example = example["results"]["tv_series"][1]
-    assert unresolved_tv_series_example["status"] == "unresolved"
-    assert unresolved_tv_series_example.get("tv_series") is None
-    resolved_track_example = example["results"]["tracks"][0]
-    assert resolved_track_example["status"] == "resolved"
-    assert resolved_track_example["track_mention"] == {
-        "track_title": "One More Time",
-        "artists": ["Daft Punk"],
-        "release_title": "Discovery",
-        "release_year": 2001,
-    }
-    assert resolved_track_example["track"]["track_title"] == ("One More Time (2011 Remaster)")
-    assert (
-        resolved_track_example["track"]["track_title"]
-        != resolved_track_example["track_mention"]["track_title"]
-    )
-    assert set(resolved_track_example["track"]) == {
-        "track_title",
-        "artists",
-        "spotify_track_id",
-        "spotify_url",
-        "music_release",
-        "cover_url",
-    }
-    assert set(resolved_track_example["track"]["music_release"]) == {
-        "release_title",
-        "artists",
-        "release_date",
-        "album_type",
-        "spotify_album_id",
-        "spotify_url",
-        "cover_url",
-    }
-    assert resolved_track_example["track"]["music_release"]["release_title"] == (
-        "Discovery (Deluxe Edition)"
-    )
-    assert (
-        resolved_track_example["track"]["music_release"]["release_title"]
-        != resolved_track_example["track_mention"]["release_title"]
-    )
-    assert (
-        resolved_track_example["track"]["cover_url"]
-        == resolved_track_example["track"]["music_release"]["cover_url"]
-    )
-    unresolved_track_example = example["results"]["tracks"][1]
-    assert unresolved_track_example["status"] == "unresolved"
-    assert unresolved_track_example.get("track") is None
-    resolved_music_release_example = example["results"]["music_releases"][0]
-    assert resolved_music_release_example["status"] == "resolved"
-    assert resolved_music_release_example["music_release_mention"] == {
-        "release_title": "Discovery",
-        "artists": ["Daft Punk"],
-        "release_year": 2001,
-    }
-    assert set(resolved_music_release_example["music_release"]) == {
-        "release_title",
-        "artists",
-        "release_date",
-        "album_type",
-        "spotify_album_id",
-        "spotify_url",
-        "cover_url",
-    }
-    assert resolved_music_release_example["music_release"]["release_title"] == (
-        "Discovery (Deluxe Edition)"
-    )
-    assert (
-        resolved_music_release_example["music_release"]["release_title"]
-        != resolved_music_release_example["music_release_mention"]["release_title"]
-    )
-    assert (
-        resolved_music_release_example["music_release"]["cover_url"]
-        == "https://i.scdn.co/image/discovery-cover"
-    )
-    unresolved_music_release_example = example["results"]["music_releases"][1]
-    assert unresolved_music_release_example["status"] == "unresolved"
-    assert (
-        unresolved_music_release_example["music_release_mention"]["release_title"]
-        == "Unknown Album"
-    )
-    assert unresolved_music_release_example["music_release_mention"]["artists"] == [
-        "Unknown Artist"
-    ]
-    assert unresolved_music_release_example.get("music_release") is None
-    resolved_book_example = example["results"]["books"][0]
-    assert resolved_book_example["status"] == "resolved"
-    assert resolved_book_example["book_mention"] == {
-        "title": "Pride and Prejudice",
-        "authors": ["Jane Austen"],
-    }
-    assert resolved_book_example["book"] == {
-        "title": "Pride and Prejudice",
-        "authors": [
-            {
-                "open_library_author_id": "OL21594A",
-                "name": "Jane Austen",
-                "open_library_url": "https://openlibrary.org/authors/OL21594A",
-            }
-        ],
-        "open_library_work_id": "OL66554W",
-        "open_library_url": "https://openlibrary.org/works/OL66554W",
-        "edition": {
-            "title": "Pride and Prejudice: A Collector's Edition",
-            "publication_year": 1813,
-            "publishers": ["T. Egerton"],
-            "isbn_10": ["0141439513"],
-            "isbn_13": ["9780141439518"],
-            "open_library_edition_id": "OL12345M",
-            "open_library_url": "https://openlibrary.org/books/OL12345M",
-            "cover_url": "https://covers.openlibrary.org/b/id/12345-L.jpg",
-        },
-        "cover_url": "https://covers.openlibrary.org/b/id/12345-L.jpg",
-        "cover_edition_id": "OL12345M",
-    }
-    unresolved_book_example = example["results"]["books"][1]
-    assert unresolved_book_example["status"] == "unresolved"
-    assert unresolved_book_example["book_mention"] == {
-        "title": "Unknown Book",
-        "authors": [],
-    }
-    assert unresolved_book_example.get("book") is None
-
-    assert "ResultModel" not in schemas
-    assert all("cover" not in schema_name.casefold() for schema_name in schemas)
-    extract_response_schema = schemas["ExtractResponse"]
-    extract_response_properties = extract_response_schema["properties"]
-    assert extract_response_schema["required"] == [
-        "market",
-        "source",
-        "transcript",
-        "statistics",
-        "results",
-    ]
-    assert extract_response_properties["market"]["pattern"] == "^[A-Z]{2}$"
-    assert extract_response_properties["statistics"] == {
-        "$ref": "#/components/schemas/ExtractionStatisticsModel"
-    }
-    assert extract_response_properties["results"] == {
-        "$ref": "#/components/schemas/ExtractionResultsModel"
-    }
-    extraction_results = schemas["ExtractionResultsModel"]
-    assert extraction_results["required"] == [
-        "movies",
-        "tv_series",
-        "tracks",
-        "music_releases",
-        "books",
-    ]
-    assert extraction_results["properties"]["movies"] == {
-        "items": {"$ref": "#/components/schemas/MovieResultModel"},
-        "type": "array",
-        "title": "Movies",
-    }
-    assert extraction_results["properties"]["tv_series"] == {
-        "items": {"$ref": "#/components/schemas/TVSeriesResultModel"},
-        "type": "array",
-        "title": "Tv Series",
-    }
-    assert extraction_results["properties"]["tracks"] == {
-        "items": {"$ref": "#/components/schemas/TrackResultModel"},
-        "type": "array",
-        "title": "Tracks",
-    }
-    assert extraction_results["properties"]["music_releases"] == {
-        "items": {"$ref": "#/components/schemas/MusicReleaseResultModel"},
-        "type": "array",
-        "title": "Music Releases",
-    }
-    assert extraction_results["properties"]["books"] == {
-        "items": {"$ref": "#/components/schemas/BookResultModel"},
-        "type": "array",
-        "title": "Books",
-    }
-    extraction_statistics = schemas["ExtractionStatisticsModel"]
-    assert extraction_statistics["required"] == [
-        "movies",
-        "tv_series",
-        "tracks",
-        "music_releases",
-        "books",
-    ]
-    assert extraction_statistics["properties"] == {
-        "movies": {"$ref": "#/components/schemas/ResultCountsModel"},
-        "tv_series": {"$ref": "#/components/schemas/ResultCountsModel"},
-        "tracks": {"$ref": "#/components/schemas/ResultCountsModel"},
-        "music_releases": {"$ref": "#/components/schemas/ResultCountsModel"},
-        "books": {"$ref": "#/components/schemas/ResultCountsModel"},
-    }
-    result_counts = schemas["ResultCountsModel"]
-    assert result_counts["required"] == ["n_mentions", "n_resolved", "n_unresolved"]
-    for count_name in result_counts["required"]:
-        assert result_counts["properties"][count_name]["minimum"] == 0
-
-    movie_result_schema = schemas["MovieResultModel"]
-    assert {"status", "movie_mention", "movie"} <= set(movie_result_schema["required"])
-    assert movie_result_schema["properties"]["movie_mention"] == {
-        "$ref": "#/components/schemas/MovieMentionModel"
-    }
-    tv_series_result_schema = schemas["TVSeriesResultModel"]
-    assert {"status", "tv_series_mention", "tv_series"} <= set(tv_series_result_schema["required"])
-    assert tv_series_result_schema["properties"]["tv_series_mention"] == {
-        "$ref": "#/components/schemas/TVSeriesMentionModel"
-    }
-    assert tv_series_result_schema["properties"]["tv_series"] == {
-        "anyOf": [
-            {"$ref": "#/components/schemas/TVSeriesModel"},
-            {"type": "null"},
-        ],
-    }
-    track_result_schema = schemas["TrackResultModel"]
-    assert {"status", "track_mention", "track"} <= set(track_result_schema["required"])
-    assert track_result_schema["properties"]["track_mention"] == {
-        "$ref": "#/components/schemas/TrackMentionModel"
-    }
-    assert track_result_schema["properties"]["track"] == {
-        "anyOf": [
-            {"$ref": "#/components/schemas/TrackModel"},
-            {"type": "null"},
-        ],
-    }
-    music_release_result_schema = schemas["MusicReleaseResultModel"]
-    assert {"status", "music_release_mention", "music_release"} <= set(
-        music_release_result_schema["required"]
-    )
-    assert music_release_result_schema["properties"]["music_release_mention"] == {
-        "$ref": "#/components/schemas/MusicReleaseMentionModel"
-    }
-    assert music_release_result_schema["properties"]["music_release"] == {
-        "anyOf": [
-            {"$ref": "#/components/schemas/MusicReleaseModel"},
-            {"type": "null"},
-        ],
-    }
-    book_result_schema = schemas["BookResultModel"]
-    assert book_result_schema["required"] == ["status", "book_mention", "book"]
-    assert book_result_schema["properties"]["book_mention"] == {
-        "$ref": "#/components/schemas/BookMentionModel"
-    }
-    assert book_result_schema["properties"]["book"] == {
-        "anyOf": [
-            {"$ref": "#/components/schemas/BookModel"},
-            {"type": "null"},
-        ],
-    }
-    music_release_mention_schema = schemas["MusicReleaseMentionModel"]
-    assert music_release_mention_schema["required"] == [
-        "release_title",
-        "artists",
-        "release_year",
-    ]
-    music_release_schema = schemas["MusicReleaseModel"]
-    assert music_release_schema["required"] == [
-        "release_title",
-        "artists",
-        "release_date",
-        "album_type",
-        "spotify_album_id",
-        "spotify_url",
-        "cover_url",
-    ]
-    assert music_release_schema["properties"]["artists"] == {
-        "items": {"$ref": "#/components/schemas/ArtistCreditModel"},
-        "type": "array",
-        "title": "Artists",
-    }
-    assert set(music_release_schema["properties"]["album_type"]["enum"]) == {
-        "album",
-        "single",
-        "compilation",
-    }
-
-    tv_series_schema = schemas["TVSeriesModel"]
-    assert {
-        "title",
-        "first_air_year",
-        "last_air_year",
-        "cast",
-        "creators",
-        "description",
-        "poster_url",
-        "tmdb_id",
-        "tmdb_url",
-        "imdb_id",
-        "imdb_url",
-        "tmdb_score",
-    } <= set(tv_series_schema["required"])
-    tv_series_properties = tv_series_schema["properties"]
-    assert tv_series_properties["tmdb_score"]["minimum"] == 0
-    assert tv_series_properties["tmdb_score"]["maximum"] == 10
-    assert (
-        tv_series_properties["tmdb_score"]["description"]
-        == "TMDB vote average on a zero-to-ten scale."
-    )
-    assert tv_series_properties["first_air_year"]["description"] == "TV First Air Year."
-    assert "unavailable rather than proof" in tv_series_properties["last_air_year"]["description"]
-    assert "First five aggregate cast" in tv_series_properties["cast"]["description"]
-    assert "created_by" in tv_series_properties["creators"]["description"]
-
-    movie_mention_schema = schemas["MovieMentionModel"]
-    assert {"title", "year"} <= set(movie_mention_schema["required"])
-    tv_series_mention_schema = schemas["TVSeriesMentionModel"]
-    assert {"title", "year"} <= set(tv_series_mention_schema["required"])
-    assert tv_series_mention_schema["properties"]["year"]["description"] == "TV First Air Year."
-    movie_schema = schemas["MovieModel"]
-    assert {"year", "tmdb_score"} <= set(movie_schema["required"])
-    track_mention_schema = schemas["TrackMentionModel"]
-    assert track_mention_schema["required"] == [
-        "track_title",
-        "artists",
-        "release_title",
-        "release_year",
-    ]
-    track_schema = schemas["TrackModel"]
-    assert track_schema["required"] == [
-        "track_title",
-        "artists",
-        "spotify_track_id",
-        "spotify_url",
-        "music_release",
-        "cover_url",
-    ]
-    assert track_schema["properties"]["artists"] == {
-        "items": {"$ref": "#/components/schemas/ArtistCreditModel"},
-        "type": "array",
-        "title": "Artists",
-    }
-    music_release_cover = music_release_schema["properties"]["cover_url"]
-    assert music_release_cover["anyOf"] == [{"type": "string"}, {"type": "null"}]
-    track_cover = track_schema["properties"]["cover_url"]
-    assert track_cover["anyOf"] == [{"type": "string"}, {"type": "null"}]
-    music_release = track_schema["properties"]["music_release"]
-    assert music_release.get(
-        "$ref"
-    ) == "#/components/schemas/MusicReleaseModel" or music_release.get("allOf") == [
-        {"$ref": "#/components/schemas/MusicReleaseModel"}
-    ]
-    artist_credit_schema = schemas["ArtistCreditModel"]
-    assert artist_credit_schema["required"] == ["spotify_artist_id", "name"]
-    book_mention_schema = schemas["BookMentionModel"]
-    assert book_mention_schema["required"] == ["title", "authors"]
-    assert book_mention_schema["properties"]["authors"] == {
-        "items": {"type": "string"},
-        "type": "array",
-        "title": "Authors",
-    }
-    book_schema = schemas["BookModel"]
-    assert book_schema["required"] == [
-        "title",
-        "authors",
-        "open_library_work_id",
-        "open_library_url",
-        "edition",
-        "cover_url",
-        "cover_edition_id",
-    ]
-    assert book_schema["properties"]["authors"] == {
-        "items": {"$ref": "#/components/schemas/EnrichedAuthorCreditModel"},
-        "type": "array",
-        "title": "Authors",
-    }
-    assert book_schema["properties"]["edition"] == {
-        "anyOf": [
-            {"$ref": "#/components/schemas/BookEditionModel"},
-            {"type": "null"},
-        ]
-    }
-    assert book_schema["properties"]["cover_url"]["anyOf"] == [
-        {"type": "string"},
-        {"type": "null"},
-    ]
-    assert book_schema["properties"]["cover_edition_id"]["anyOf"] == [
-        {"type": "string"},
-        {"type": "null"},
-    ]
-    book_edition_schema = schemas["BookEditionModel"]
-    assert book_edition_schema["required"] == [
-        "title",
-        "publication_year",
-        "publishers",
-        "isbn_10",
-        "isbn_13",
-        "open_library_edition_id",
-        "open_library_url",
-        "cover_url",
-    ]
-    assert book_edition_schema["properties"]["publishers"] == {
-        "items": {"type": "string"},
-        "type": "array",
-        "title": "Publishers",
-    }
-    assert book_edition_schema["properties"]["isbn_10"] == {
-        "items": {"type": "string"},
-        "type": "array",
-        "title": "Isbn 10",
-    }
-    assert book_edition_schema["properties"]["isbn_13"] == {
-        "items": {"type": "string"},
-        "type": "array",
-        "title": "Isbn 13",
-    }
-    assert book_edition_schema["properties"]["title"]["anyOf"] == [
-        {"type": "string"},
-        {"type": "null"},
-    ]
-    assert book_edition_schema["properties"]["publication_year"]["anyOf"] == [
-        {"type": "integer"},
-        {"type": "null"},
-    ]
-    assert book_edition_schema["properties"]["cover_url"]["anyOf"] == [
-        {"type": "string"},
-        {"type": "null"},
-    ]
-    enriched_author_credit_schema = schemas["EnrichedAuthorCreditModel"]
-    assert enriched_author_credit_schema["required"] == [
-        "open_library_author_id",
-        "name",
-        "open_library_url",
-    ]
-    assert set(document["components"]["schemas"]["Platform"]["enum"]) == {
-        "youtube",
-        "instagram",
-        "facebook",
-        "tiktok",
-        "x",
-    }
-    assert "YouTube, Instagram, Facebook, TikTok, or X" in operation["description"]
-    assert "first-reference order" in operation["description"]
-    assert "Each statistics category counts returned results" in operation["description"]
-    assert "Track Results retain their interpreted Track Mention" in operation["description"]
-    assert (
-        "Music Release Results retain their interpreted Music Release Mention"
-        in operation["description"]
-    )
-    assert "provider-reported release date" in operation["description"]
-    assert "music_release is the Spotify Album attached" in operation["description"]
-    assert "first provider-ordered Spotify-hosted Album image URL" in operation["description"]
-    assert "artwork link-back" in operation["description"]
-    assert "worldwide-edition" in operation["description"]
-    assert "Music Releases" in operation["summary"]
-    assert "Book Works" in operation["summary"]
-    assert operation["deprecated"] is True
-    assert "Temporary synchronous compatibility endpoint" in operation["description"]
-    assert "POST /api/extraction-jobs" in operation["description"]
-    assert "Book Work Results retain their interpreted Book Mention" in operation["description"]
-    assert "Open Library Work title" in operation["description"]
-    assert (
-        "Book Work cover_url first uses the selected Edition's own cover"
-        in operation["description"]
-    )
-    assert "the fallback never populates edition.cover_url" in operation["description"]
-    assert "Book Work cover fields without another request" in operation["description"]
-    assert "English-first Open Library relevance" in operation["description"]
-    assert (
-        "unrestricted fallback for missing or audiobook English results" in operation["description"]
-    )
-    assert "independent of Effective Market and Source Edition signals" in operation["description"]
-    assert (
-        "Any TMDB, Spotify, or Open Library provider failure fails the complete request."
-        in operation["description"]
-    )
-    assert (
-        "Any TMDB, Spotify, or Open Library provider failure fails the complete request."
-        in responses["502"]["description"]
-    )
-    internal_operation = document["paths"]["/api/internal/extractions"]["post"]
-    internal_responses = internal_operation["responses"]
-    assert set(internal_responses) == {"202", "422", "503"}
-    unavailable_schema = internal_responses["503"]["content"]["application/json"]["schema"]
-    assert unavailable_schema == {"$ref": "#/components/schemas/ErrorResponse"}
-    internal_request_schema = internal_operation["requestBody"]["content"]["application/json"][
-        "schema"
-    ]
-    assert internal_request_schema == {"$ref": "#/components/schemas/TranscriptExtractRequest"}
-    transcript_extract_request = schemas["TranscriptExtractRequest"]
-    assert transcript_extract_request["required"] == ["transcript"]
-    transcript_market = transcript_extract_request["properties"]["market"]
-    assert transcript_market["examples"] == ["US", "JP"]
-    assert transcript_market["anyOf"][0]["pattern"] == "^[A-Z]{2}$"
-    internal_response_schema = internal_responses["202"]["content"]["application/json"]["schema"]
-    assert internal_response_schema == {"$ref": "#/components/schemas/AcceptedExtractionJob"}
 
 
 class _MarketPipeline:
@@ -1750,24 +950,16 @@ async def test_extract_validates_forwards_and_exposes_the_effective_market(
 ) -> None:
     """Use the supplied market or configured US default through the HTTP contract."""
     pipeline = _MarketPipeline()
-    _install_pipeline(app, pipeline)
+    harness = _install_pipeline(app, pipeline)
 
-    explicit_response = await client.post(
-        "/api/extractions",
-        json={"url": _CANONICAL_URL, "market": "JP"},
-    )
-    default_response = await client.post(
-        "/api/extractions",
-        json={"url": _CANONICAL_URL},
-    )
-    invalid_response = await client.post(
-        "/api/extractions",
-        json={"url": _CANONICAL_URL, "market": "jp"},
-    )
+    explicit_response = await harness.run_source(client, _CANONICAL_URL, "JP")
+    default_response = await harness.run_source(client, _CANONICAL_URL)
+    invalid_response = await harness.admit_source(client, _CANONICAL_URL, "jp")
 
     assert explicit_response.status_code == 200
-    assert explicit_response.json()["market"] == "JP"
-    assert explicit_response.json()["statistics"] == {
+    assert explicit_response.json()["status"] == "succeeded"
+    assert explicit_response.json()["result"]["market"] == "JP"
+    assert explicit_response.json()["result"]["statistics"] == {
         "movies": {"n_mentions": 0, "n_resolved": 0, "n_unresolved": 0},
         "tv_series": {"n_mentions": 0, "n_resolved": 0, "n_unresolved": 0},
         "tracks": {"n_mentions": 0, "n_resolved": 0, "n_unresolved": 0},
@@ -1775,6 +967,7 @@ async def test_extract_validates_forwards_and_exposes_the_effective_market(
         "books": {"n_mentions": 0, "n_resolved": 0, "n_unresolved": 0},
     }
     assert default_response.status_code == 200
-    assert default_response.json()["market"] == "US"
+    assert default_response.json()["status"] == "succeeded"
+    assert default_response.json()["result"]["market"] == "US"
     assert invalid_response.status_code == 422
     assert pipeline.calls == [(_CANONICAL_URL, "JP"), (_CANONICAL_URL, None)]

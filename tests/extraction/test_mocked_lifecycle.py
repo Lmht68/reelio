@@ -244,6 +244,38 @@ def _pipeline(provider: _QueuedSourceTranscriptProvider) -> ExtractionPipeline:
     )
 
 
+async def test_public_application_exposes_only_source_job_admission_and_status() -> None:
+    """Expose the public Source Job routes and reject the removed synchronous route."""
+    application = create_app()
+    transport = ASGITransport(app=application)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        document_response = await client.get("/openapi.json")
+        removed_route_response = await client.post(
+            "/api/extractions",
+            json={"url": _SUBMITTED_URL},
+        )
+
+    assert document_response.status_code == 200
+    paths = document_response.json()["paths"]
+    assert "/api/extraction-jobs" in paths
+    assert "/api/extraction-jobs/{job_id}" in paths
+    assert "/api/extractions" not in paths
+    assert paths["/api/extraction-jobs"]["post"]["summary"] == "Admit a Source Extraction Job"
+    assert paths["/api/extraction-jobs"]["post"]["description"] == (
+        "Durably commit one owner-scoped Source Extraction Job and return its polling "
+        "location without executing provider work in the API process."
+    )
+    assert paths["/api/extraction-jobs/{job_id}"]["get"]["summary"] == (
+        "Get a Source Extraction Job"
+    )
+    assert paths["/api/extraction-jobs/{job_id}"]["get"]["description"] == (
+        "Return the owner-scoped queued, running, succeeded, or failed projection for "
+        "one Source Extraction Job."
+    )
+    assert removed_route_response.status_code == 404
+
+
 async def test_public_source_job_http_lifecycle_runs_real_pipeline_and_mapper() -> None:
     """Expose queued, running, then the unchanged successful Source result."""
     job_id = _job_id(1)

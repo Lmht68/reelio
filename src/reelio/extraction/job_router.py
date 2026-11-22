@@ -75,6 +75,11 @@ IdempotencyKeyHeader = Annotated[UUID, Header(alias="Idempotency-Key")]
     "/extraction-jobs",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=job_schemas.AcceptedExtractionJob,
+    summary="Admit a Source Extraction Job",
+    description=(
+        "Durably commit one owner-scoped Source Extraction Job and return its polling "
+        "location without executing provider work in the API process."
+    ),
     responses={
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "model": extraction_schemas.ErrorResponse,
@@ -206,6 +211,11 @@ async def _admit_job(
 @router.get(
     "/extraction-jobs/{job_id}",
     response_model=job_schemas.ExtractionJobStatusResponse,
+    summary="Get a Source Extraction Job",
+    description=(
+        "Return the owner-scoped queued, running, succeeded, or failed projection for "
+        "one Source Extraction Job."
+    ),
     responses={
         status.HTTP_404_NOT_FOUND: {
             "model": extraction_schemas.ErrorResponse,

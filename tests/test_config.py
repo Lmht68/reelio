@@ -11,7 +11,6 @@ from reelio.cache import CacheConfig
 from reelio.config import AppConfig, Environment
 from reelio.database import DatabaseConfig
 from reelio.extraction.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
-from reelio.extraction.compatibility_telemetry import CompatibilityTelemetryConfig
 from reelio.extraction.coordination import CoordinationConfig
 from reelio.extraction.job_config import ExtractionJobConfig
 from reelio.extraction.services.enrichment.config import OpenLibraryConfig, TMDBConfig
@@ -731,69 +730,3 @@ def test_create_app_retains_the_injected_anonymous_owner_manager() -> None:
     application = create_app(anonymous_owner_manager=manager)
 
     assert application.state.anonymous_owner_manager is manager
-
-
-def test_compatibility_telemetry_defaults_to_no_caller_labels() -> None:
-    """Group every compatibility caller as unidentified without explicit configuration."""
-    settings = _without_dotenv(CompatibilityTelemetryConfig)
-
-    assert settings.caller_allowlist == frozenset()
-
-
-def test_compatibility_telemetry_reads_json_caller_allowlist(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Read safe compatibility caller labels from the exact JSON environment setting."""
-    monkeypatch.setenv(
-        "REELIO_COMPATIBILITY_CALLER_ALLOWLIST",
-        '["frontend_legacy", "operator-tool"]',
-    )
-
-    settings = _without_dotenv(CompatibilityTelemetryConfig)
-
-    assert settings.caller_allowlist == frozenset({"frontend_legacy", "operator-tool"})
-
-
-def test_compatibility_telemetry_collapses_duplicate_caller_labels(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Treat duplicate configured caller labels as one safe log bucket."""
-    monkeypatch.setenv(
-        "REELIO_COMPATIBILITY_CALLER_ALLOWLIST",
-        '["frontend_legacy", "frontend_legacy"]',
-    )
-
-    settings = _without_dotenv(CompatibilityTelemetryConfig)
-
-    assert settings.caller_allowlist == frozenset({"frontend_legacy"})
-
-
-@pytest.mark.parametrize(
-    "caller_allowlist",
-    [
-        '["Uppercase"]',
-        '["contains spaces"]',
-        f'["{"a" * 65}"]',
-    ],
-)
-def test_compatibility_telemetry_rejects_invalid_configured_caller_labels(
-    monkeypatch: pytest.MonkeyPatch,
-    caller_allowlist: str,
-) -> None:
-    """Reject caller labels that are not bounded operational identifiers."""
-    monkeypatch.setenv("REELIO_COMPATIBILITY_CALLER_ALLOWLIST", caller_allowlist)
-
-    with pytest.raises(ValidationError, match="caller labels must match"):
-        _without_dotenv(CompatibilityTelemetryConfig)
-
-
-def test_create_app_retains_the_injected_compatibility_telemetry_config() -> None:
-    """Keep deterministic compatibility telemetry configuration on application state."""
-    telemetry_config = _without_dotenv(
-        CompatibilityTelemetryConfig,
-        caller_allowlist=frozenset({"frontend_legacy"}),
-    )
-
-    application = create_app(compatibility_telemetry_config=telemetry_config)
-
-    assert application.state.compatibility_telemetry_config is telemetry_config
