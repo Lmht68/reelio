@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from reelio.config import Environment, app_settings
 from reelio.extraction.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
+from reelio.extraction.compatibility_telemetry import CompatibilityTelemetryConfig
 from reelio.extraction.exceptions import (
     ExtractionError,
     extraction_error_handler,
@@ -70,6 +71,7 @@ def _lifespan_for(
 def create_app(
     job_store_factory: _JobStoreFactory | None = None,
     anonymous_owner_manager: AnonymousOwnerManager | None = None,
+    compatibility_telemetry_config: CompatibilityTelemetryConfig | None = None,
 ) -> FastAPI:
     """Build and configure the Reelio FastAPI application.
 
@@ -79,6 +81,9 @@ def create_app(
             when omitted.
         anonymous_owner_manager: Optional owner-cookie manager used by extraction-job
             routes. The environment-configured production manager is used when omitted.
+        compatibility_telemetry_config: Optional allowlisted compatibility caller
+            telemetry configuration. The environment-configured production configuration is
+            used when omitted.
 
     Returns:
         FastAPI: The composed application instance.
@@ -89,6 +94,7 @@ def create_app(
     owner_manager = anonymous_owner_manager or AnonymousOwnerManager(
         AnonymousOwnerConfig()  # type: ignore[call-arg]  # BaseSettings resolves the required secret.
     )
+    telemetry_config = compatibility_telemetry_config or CompatibilityTelemetryConfig()
     configure_logging(app_settings.log_level)
     application = FastAPI(
         title="Reelio API",
@@ -98,6 +104,7 @@ def create_app(
         lifespan=configured_lifespan,
     )
     application.state.anonymous_owner_manager = owner_manager
+    application.state.compatibility_telemetry_config = telemetry_config
     application.include_router(ops_router)
     application.include_router(extraction_router)
     application.include_router(extraction_job_router)

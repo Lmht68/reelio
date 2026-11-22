@@ -34,6 +34,7 @@ _API_ENVIRONMENT = {
     "REELIO_LOG_LEVEL",
     "REELIO_ANONYMOUS_OWNER_HMAC_SECRET",
     "REELIO_EXTRACTION_ACTIVE_JOB_CAP",
+    "REELIO_COMPATIBILITY_CALLER_ALLOWLIST",
 }
 _WORKER_ENVIRONMENT = {
     "REELIO_COORDINATION_DATABASE_URL",
@@ -313,6 +314,7 @@ def test_compose_renders_local_deployment_contract() -> None:
     assert api_environment["REELIO_LOG_LEVEL"] == "INFO"
     assert api_environment["REELIO_ANONYMOUS_OWNER_HMAC_SECRET"] == ("anonymous-owner-hmac-secret")
     assert api_environment["REELIO_EXTRACTION_ACTIVE_JOB_CAP"] == "10"
+    assert api_environment["REELIO_COMPATIBILITY_CALLER_ALLOWLIST"] == "[]"
 
     assert worker["command"] == ["reelio-worker"]
     assert worker["restart"] == "unless-stopped"

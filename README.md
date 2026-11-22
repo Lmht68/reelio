@@ -76,6 +76,10 @@ It joins only the default network and has no provider, cache, coordination, or T
 The single `reelio-worker` process receives coordination, cache, Textify, LLM, and catalog-provider settings and is the only Reelio role attached to `reelio-textify`.
 Compose fixes the worker cache URL to `redis://redis:6379/0` and defaults its Textify origin to `http://textify:8182`.
 
+`REELIO_COMPATIBILITY_CALLER_ALLOWLIST` is an API-only JSON array of non-secret stable labels for temporary synchronous caller inventory.
+For example, `["frontend_legacy","partner_batch"]` allowlists exactly those operational labels.
+An empty array is the safe default and groups every caller as `unidentified`.
+
 Source execution outside containers must instead use host-reachable endpoints, such as `http://127.0.0.1:8182` for Textify and a loopback Redis URL when caching is enabled.
 
 Start Textify first from its checkout with the `textify` project name and the GPU profile.
@@ -129,11 +133,13 @@ export REELIO_LIVE_SOURCE_URL_2
 uv run --locked pytest -m live tests/test_live_compose.py --log-cli-level=INFO
 ```
 
-Use two fresh uncached sources with distinct Screen Work, Music, and Book Work mentions, and enough runtime for both jobs to be running together.
-The harness validates the public job contract through `POST /api/extraction-jobs` and `GET /api/extraction-jobs/{job_id}`, provider dispatch/cache evidence, retry timing, cache reuse, and recovery after both restarts.
+Use two fresh uncached sources with distinct Screen Work, Music, and Book Work mentions, enough runtime for both fresh jobs to be `running` together, worker concurrency exactly two, and an active-job cap of at least three.
+The harness proves that two jobs occupy worker slots while a third queue probe stays `queued`, and that API health and owner-authorized status reads remain responsive in that state.
+It then restarts the API, hard-restarts the worker, verifies lease recovery for both interrupted jobs, and rejects any replacement Textify admission.
+It also proves two cookie-preserving owner profiles cannot observe each other's repeat jobs, and that exact-source repeats reuse cached work.
 Its telemetry contains allowlisted provider names, counts, response-status buckets, and timings only.
 It never prints source URLs, transcripts, credentials, capability links, provider request or response bodies, cookies, cache keys, raw worker logs, or full environments.
-Cleanup deletes only the four UUIDs admitted by this invocation and waits for the corresponding Reelio coordination count to return to its baseline.
+Cleanup deletes only the five UUIDs admitted by this invocation and waits for the corresponding Reelio coordination count to return to its baseline.
 It does not stop either deployment, clear provider records, clear Textify jobs, purge Redis after setup, or delete cache entries.
 
 ### Shutdown and rollback
@@ -150,13 +156,14 @@ On `SIGINT` or `SIGTERM`, the worker stops claiming work, cancels active attempt
 If a process ends before that graceful path completes, another worker can reclaim the work when its lease expires.
 Stop Textify's worker before its remaining services according to Textify's documented shutdown procedure.
 
-For a clean release-level rollback, select a previously retained `REELIO_IMAGE_TAG` and its matching Compose release, then run:
+For a clean release-level rollback, select a retained `REELIO_IMAGE_TAG` and its matching Compose release, then run:
 
 ```shell
-docker compose --env-file .env up -d --no-build
+REELIO_IMAGE_TAG=<retained-backend-tag> docker compose --env-file .env up -d --no-build
 ```
 
-Preserve `reelio-postgres-data` and the independent Textify stack throughout rollback.
+This preserves `reelio-postgres-data` and the independent Textify stack.
+Never run `docker compose down --volumes` during rollback.
 Never enable or reintroduce an in-process transcription fallback.
 
 ## API
@@ -201,6 +208,7 @@ The API provides no list, cancellation, manual-retry, webhook, SSE, or streaming
 ```bash
 curl -X POST http://127.0.0.1:8000/api/extractions \
   -H 'Content-Type: application/json' \
+  -H 'X-Reelio-Compatibility-Caller: frontend_legacy' \
   -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
 ```
 
@@ -209,7 +217,17 @@ It accepts a public video `url` and an optional two-letter Spotify `market`, suc
 The endpoint privately admits one durable Source Extraction Job and waits for its worker-completed terminal result without canceling that work when the caller disconnects.
 It returns the established synchronous response without a job identifier or owner cookie.
 New callers should use the durable Extraction Job workflow above.
-Remove this endpoint only after known callers migrate.
+Remove this endpoint only through issue 16 after every known label and the `unidentified` bucket are zero for the deployment's declared observation window.
+
+#### Caller inventory and retirement gate
+
+Inventory every supported synchronous integration before cutover and assign each a non-secret stable label that matches `^[a-z0-9][a-z0-9_-]{0,63}$`.
+Set `REELIO_COMPATIBILITY_CALLER_ALLOWLIST` on the API to a JSON array containing exactly those labels.
+Each integration sends its label in the optional `X-Reelio-Compatibility-Caller` request header.
+Compatibility request logs retain `stage=extraction_compatibility` and add only the safe `caller` field.
+Missing, malformed, and unlisted header values are grouped as `caller=unidentified`; their raw values are never logged.
+Inspect `stage=extraction_compatibility` counts grouped by `caller` for the declared observation window.
+Block endpoint removal while any known caller label or `unidentified` appears in that window.
 
 The response contains:
 

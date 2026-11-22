@@ -12,6 +12,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from reelio.extraction.compatibility import ExtractionCompatibilityService
+from reelio.extraction.compatibility_telemetry import CompatibilityTelemetryConfig
 from reelio.extraction.exceptions import (
     CatalogProviderError,
     DurationLimitExceededError,
@@ -533,14 +534,29 @@ async def test_endpoint_projects_all_terminal_domain_failures(
     assert len(pipeline.calls) == (3 if error.retryable else 1)
 
 
-async def test_endpoint_logs_only_a_fixed_compatibility_event() -> None:
-    """Keep submitted URL, provider content, and private owner data out of telemetry."""
-    source_url = f"{_SUBMITTED_URL}&telemetry=url-sentinel"
+@pytest.mark.parametrize(
+    ("caller_header", "expected_caller"),
+    [
+        ("frontend_legacy", "frontend_legacy"),
+        (None, "unidentified"),
+        ("unlisted-header-sentinel", "unidentified"),
+        ("malformed caller label", "unidentified"),
+    ],
+)
+async def test_endpoint_logs_only_an_allowlisted_compatibility_caller(
+    caller_header: str | None,
+    expected_caller: str,
+) -> None:
+    """Keep raw compatibility headers, request data, and private owner data out of logs."""
+    source_url = f"{_SUBMITTED_URL}&telemetry=url-body-sentinel"
     owner_digest = b"owner-digest-sentinel"
     pipeline = _RecordingPipeline()
     harness = ExtractionCompatibilityHarness(pipeline)
     harness.application.state.anonymous_owner_manager = _FixedOwnerManager(
         _FixedOwner(owner_digest)
+    )
+    harness.application.state.compatibility_telemetry_config = CompatibilityTelemetryConfig(
+        caller_allowlist=frozenset({"frontend_legacy"}),
     )
     records: list[logging.LogRecord] = []
 
@@ -554,7 +570,15 @@ async def test_endpoint_logs_only_a_fixed_compatibility_event() -> None:
     try:
         async with harness.lifespan():
             async with harness.client() as client:
-                response = await client.post("/api/extractions", json={"url": source_url})
+                response = await client.post(
+                    "/api/extractions",
+                    json={"url": source_url},
+                    headers=(
+                        {"X-Reelio-Compatibility-Caller": caller_header}
+                        if caller_header is not None
+                        else None
+                    ),
+                )
     finally:
         logger.removeHandler(handler)
 
@@ -563,9 +587,16 @@ async def test_endpoint_logs_only_a_fixed_compatibility_event() -> None:
         "synchronous extraction compatibility request"
     ]
     assert records[0].__dict__["stage"] == "extraction_compatibility"
-    for private_value in (source_url, "Compatibility transcript.", owner_digest.decode()):
+    assert records[0].__dict__["caller"] == expected_caller
+    private_values = [
+        source_url,
+        "Compatibility transcript.",
+        owner_digest.decode(),
+    ]
+    if caller_header is not None and caller_header != "frontend_legacy":
+        private_values.append(caller_header)
+    for private_value in private_values:
         assert private_value not in str(records[0].__dict__)
-
 
 def test_unknown_stored_failure_code_is_projected_as_generic_internal_error() -> None:
     """Do not expose an unrecognized persisted failure classification or message."""

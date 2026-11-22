@@ -1,13 +1,14 @@
 """HTTP routing and domain-to-schema conversion for extraction."""
 
 import logging
-from typing import Annotated
+from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, Request, status
 from fastapi.responses import JSONResponse
 
 from reelio.extraction import schemas as extraction_schemas
 from reelio.extraction.compatibility import ExtractionCompatibilityService
+from reelio.extraction.compatibility_telemetry import CompatibilityTelemetryConfig
 from reelio.extraction.exceptions import extraction_failure_response
 from reelio.extraction.job_router import (
     AnonymousOwnerManagerDependency,
@@ -241,6 +242,28 @@ def get_compatibility_service(
     return ExtractionCompatibilityService(store)
 
 
+def get_compatibility_telemetry_config(request: Request) -> CompatibilityTelemetryConfig:
+    """Provide the application-owned compatibility caller telemetry configuration.
+
+    Args:
+        request: Current request whose application owns the configuration.
+
+    Returns:
+        The allowlisted compatibility telemetry configuration.
+    """
+    return cast(CompatibilityTelemetryConfig, request.app.state.compatibility_telemetry_config)
+
+
+CompatibilityTelemetryConfigDependency = Annotated[
+    CompatibilityTelemetryConfig,
+    Depends(get_compatibility_telemetry_config),
+]
+CompatibilityCallerHeader = Annotated[
+    str | None,
+    Header(alias="X-Reelio-Compatibility-Caller"),
+]
+
+
 CompatibilityServiceDependency = Annotated[
     ExtractionCompatibilityService,
     Depends(get_compatibility_service),
@@ -396,6 +419,8 @@ async def extract(
     payload: extraction_schemas.ExtractRequest,
     compatibility_service: CompatibilityServiceDependency,
     owner_manager: AnonymousOwnerManagerDependency,
+    compatibility_telemetry_config: CompatibilityTelemetryConfigDependency,
+    compatibility_caller: CompatibilityCallerHeader = None,
 ) -> extraction_schemas.ExtractResponse | JSONResponse:
     """Wait for one queue-backed Source job without exposing job lifecycle details.
 
@@ -403,6 +428,8 @@ async def extract(
         payload: Validated extraction request containing Source URL and optional market.
         compatibility_service: Durable admission and terminal-wait coordinator.
         owner_manager: Anonymous owner resolver used only for the private job lookup.
+        compatibility_telemetry_config: Allowlisted compatibility caller classifier.
+        compatibility_caller: Optional request-header caller label classified before logging.
 
     Returns:
         ExtractResponse: Existing successful Source extraction response.
@@ -410,7 +437,10 @@ async def extract(
     """
     logger.info(
         "synchronous extraction compatibility request",
-        extra={"stage": "extraction_compatibility"},
+        extra={
+            "stage": "extraction_compatibility",
+            "caller": compatibility_telemetry_config.classify_caller(compatibility_caller),
+        },
     )
     owner = owner_manager.resolve_or_issue(None)
     try:

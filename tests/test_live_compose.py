@@ -593,19 +593,64 @@ async def _wait_until_both_running(
 
 async def _assert_running_resources_responsive(
     client: httpx.AsyncClient,
-    jobs: tuple[_LiveJob, _LiveJob],
+    fresh_jobs: tuple[_LiveJob, _LiveJob],
+    queue_probe: _LiveJob,
 ) -> None:
-    """Require API health and both public status resources while slots are occupied."""
+    """Require API health, two running jobs, and one queued job concurrently."""
     health_task = asyncio.create_task(
         _health_payload(_required_live_setting("REELIO_LIVE_BASE_URL"))
     )
-    status_tasks = tuple(asyncio.create_task(_read_job_status(client, job)) for job in jobs)
+    status_tasks = tuple(
+        asyncio.create_task(_read_job_status(client, job)) for job in (*fresh_jobs, queue_probe)
+    )
     health = await health_task
-    statuses = await asyncio.gather(*status_tasks)
+    first_status, second_status, queue_probe_status = await asyncio.gather(*status_tasks)
     if health != {"status": "ok"}:
-        pytest.fail("Reelio API health was not responsive while both jobs were running")
-    if not all(isinstance(status, RunningExtractionJob) for status, _ in statuses):
-        pytest.fail("Public Extraction Job status was not responsive while both jobs ran")
+        pytest.fail("Reelio API health was not responsive while worker slots were occupied")
+    if not all(
+        isinstance(job_status, RunningExtractionJob)
+        for job_status in (first_status[0], second_status[0])
+    ):
+        pytest.fail("Fresh public Extraction Job status was not running while slots were occupied")
+    if not isinstance(queue_probe_status[0], QueuedExtractionJob):
+        pytest.fail("Queue-probe Extraction Job did not remain queued while slots were occupied")
+
+
+async def _assert_repeat_profiles_are_isolated(
+    first_client: httpx.AsyncClient,
+    first_job: _LiveJob,
+    second_client: httpx.AsyncClient,
+    second_job: _LiveJob,
+) -> None:
+    """Require owner-isolated repeat jobs to match the nonexistent-job response."""
+    nonexistent_location = f"/api/extraction-jobs/{uuid4()}"
+    try:
+        (
+            first_missing_response,
+            first_other_response,
+            second_missing_response,
+            second_other_response,
+        ) = await asyncio.gather(
+            first_client.get(nonexistent_location),
+            first_client.get(second_job.location),
+            second_client.get(nonexistent_location),
+            second_client.get(first_job.location),
+        )
+    except httpx.HTTPError:
+        pytest.fail("Owner-isolation status requests did not complete")
+
+    for other_response, missing_response in (
+        (first_other_response, first_missing_response),
+        (second_other_response, second_missing_response),
+    ):
+        if other_response.status_code != 404 or missing_response.status_code != 404:
+            pytest.fail("Owner-isolation status response did not match nonexistent-job status")
+        try:
+            matches_nonexistent_body = other_response.json() == missing_response.json()
+        except json.JSONDecodeError:
+            pytest.fail("Owner-isolation status response did not return JSON")
+        if not matches_nonexistent_body:
+            pytest.fail("Owner-isolation status response did not match nonexistent-job body")
 
 
 async def _wait_for_two_attached_textify_jobs(
@@ -913,7 +958,7 @@ def _log_safe_result_summary(
 
 @pytest.mark.asyncio
 async def test_live_provider_smoke_recovers_two_public_jobs_and_reuses_cache() -> None:
-    """Exercise isolated two-job public API work across API and worker restarts."""
+    """Exercise queueing, recovery, cache reuse, and owner isolation in one deployment."""
     source_urls = (
         _required_live_setting("REELIO_LIVE_SOURCE_URL_1"),
         _required_live_setting("REELIO_LIVE_SOURCE_URL_2"),
@@ -954,7 +999,8 @@ async def test_live_provider_smoke_recovers_two_public_jobs_and_reuses_cache() -
             )
             fresh_jobs = await _admit_pair(client, source_urls, admitted_job_ids)
             await _wait_until_both_running(client, fresh_jobs)
-            await _assert_running_resources_responsive(client, fresh_jobs)
+            queue_probe = await _admit_job(client, source_urls[0], 3, admitted_job_ids)
+            await _assert_running_resources_responsive(client, fresh_jobs, queue_probe)
             await _wait_for_two_attached_textify_jobs(
                 client,
                 fresh_jobs,
@@ -968,7 +1014,9 @@ async def test_live_provider_smoke_recovers_two_public_jobs_and_reuses_cache() -
             worker_after_api_restart = await asyncio.to_thread(_worker_runtime)
             if worker_after_api_restart != worker_before_api_restart:
                 pytest.fail("Reelio API restart changed the worker container runtime")
-            await asyncio.gather(*(_read_job_status(client, job) for job in fresh_jobs))
+            await asyncio.gather(
+                *(_read_job_status(client, job) for job in (*fresh_jobs, queue_probe))
+            )
 
             await asyncio.to_thread(
                 _reelio_compose,
@@ -981,7 +1029,10 @@ async def test_live_provider_smoke_recovers_two_public_jobs_and_reuses_cache() -
             )
             await _wait_for_worker_restart(worker_after_api_restart)
 
-            fresh_results = await _wait_for_pair_success(client, fresh_jobs)
+            fresh_results, _queue_probe_result = await asyncio.gather(
+                _wait_for_pair_success(client, fresh_jobs),
+                _wait_for_terminal_success(client, queue_probe),
+            )
             if (
                 await asyncio.to_thread(
                     _worker_attempt_count,
@@ -999,8 +1050,25 @@ async def test_live_provider_smoke_recovers_two_public_jobs_and_reuses_cache() -
             _assert_required_distinct_mentions(*fresh_results)
             _log_safe_result_summary(*fresh_results)
 
-            repeat_jobs = await _admit_pair(client, source_urls, admitted_job_ids)
-            repeat_results = await _wait_for_pair_success(client, repeat_jobs)
+            async with (
+                _live_api_client() as first_repeat_client,
+                _live_api_client() as second_repeat_client,
+            ):
+                first_repeat_job, second_repeat_job = await asyncio.gather(
+                    _admit_job(first_repeat_client, source_urls[0], 4, admitted_job_ids),
+                    _admit_job(second_repeat_client, source_urls[1], 5, admitted_job_ids),
+                )
+                repeat_jobs = (first_repeat_job, second_repeat_job)
+                await _assert_repeat_profiles_are_isolated(
+                    first_repeat_client,
+                    first_repeat_job,
+                    second_repeat_client,
+                    second_repeat_job,
+                )
+                repeat_results = await asyncio.gather(
+                    _wait_for_terminal_success(first_repeat_client, first_repeat_job),
+                    _wait_for_terminal_success(second_repeat_client, second_repeat_job),
+                )
             if _payload_digest(fresh_results[0].model_dump(mode="json")) != _payload_digest(
                 repeat_results[0].model_dump(mode="json")
             ):
