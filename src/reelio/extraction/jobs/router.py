@@ -7,17 +7,16 @@ from uuid import UUID
 from fastapi import APIRouter, Cookie, Depends, Header, Request, status
 from fastapi.responses import JSONResponse
 
-from reelio.extraction import job_schemas
+import reelio.extraction.jobs.schemas as job_schemas
 from reelio.extraction import schemas as extraction_schemas
-from reelio.extraction.anonymous_owner import (
+from reelio.extraction.jobs.anonymous_owner import (
     ANONYMOUS_OWNER_COOKIE_NAME,
     AnonymousOwnerManager,
     ResolvedAnonymousOwner,
 )
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.state import (
     AdmittedExtractionJob,
     ExtractionJobCapacityExceededError,
-    ExtractionJobStore,
     ExtractionJobStoreUnavailableError,
     FailedExtractionJob,
     QueuedSourceJob,
@@ -26,6 +25,7 @@ from reelio.extraction.jobs import (
     RunningTranscriptJob,
     SucceededExtractionJob,
 )
+from reelio.extraction.jobs.store import ExtractionJobStore
 
 router = APIRouter(prefix="/api", tags=["extraction jobs"])
 internal_router = APIRouter(prefix="/api/internal", tags=["internal extraction"])

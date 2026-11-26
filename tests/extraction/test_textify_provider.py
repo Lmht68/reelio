@@ -10,17 +10,18 @@ from uuid import uuid4
 import httpx
 import pytest
 
-import reelio.extraction.services.textify as textify_adapter
+import reelio.extraction.services.textify.provider as textify_adapter
 from reelio.cache import DisabledCache
-from reelio.extraction.coordination import CoordinationConfig, TextifyCoordination
 from reelio.extraction.exceptions import (
     RetryableTranscriptionError,
     TranscriptionError,
 )
-from reelio.extraction.services.textify import (
-    TextifyConfig,
-    TextifySourceTranscriptProvider,
+from reelio.extraction.services.textify.config import TextifyConfig
+from reelio.extraction.services.textify.coordination import (
+    CoordinationConfig,
+    TextifyCoordination,
 )
+from reelio.extraction.services.textify.provider import TextifySourceTranscriptProvider
 from reelio.extraction.types import Platform, TranscriptMethod
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"

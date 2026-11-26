@@ -7,8 +7,8 @@ from uuid import UUID
 
 import pytest
 
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.state import (
     EXTRACTION_RESPONSE_VERSION,
     TRANSCRIPT_EXTRACTION_RESPONSE_VERSION,
     AdmittedExtractionJob,

@@ -7,9 +7,9 @@ from contextlib import AsyncExitStack, suppress
 
 from reelio.config import app_settings
 from reelio.extraction.factory import create_production_extraction_pipeline
-from reelio.extraction.job_config import ExtractionJobConfig
-from reelio.extraction.job_store import create_production_extraction_job_store
-from reelio.extraction.worker import ExtractionJobWorker
+from reelio.extraction.jobs.config import ExtractionJobConfig
+from reelio.extraction.jobs.postgres import create_production_extraction_job_store
+from reelio.extraction.jobs.worker import ExtractionJobWorker
 from reelio.logging import configure_logging
 
 logger = logging.getLogger(__name__)

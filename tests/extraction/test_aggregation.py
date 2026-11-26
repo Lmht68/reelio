@@ -10,7 +10,7 @@ from reelio.extraction.exceptions import (
     PipelineTimeoutError,
 )
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.services.enrichment.service import ExtractionResultAggregator
+from reelio.extraction.services.enrichment.aggregator import ExtractionResultAggregator
 from reelio.extraction.types import (
     BookMention,
     BookMentions,

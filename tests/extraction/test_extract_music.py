@@ -10,10 +10,10 @@ import pytest
 
 from reelio.cache import DisabledCache
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.service import ExtractionPipeline
+from reelio.extraction.pipeline import ExtractionPipeline
 from reelio.extraction.services.catalog.config import SpotifyConfig
 from reelio.extraction.services.catalog.spotify import SpotifyCatalog
-from reelio.extraction.services.enrichment.service import ExtractionResultAggregator
+from reelio.extraction.services.enrichment.aggregator import ExtractionResultAggregator
 from reelio.extraction.services.enrichment.spotify import SpotifyMusicResolver
 from reelio.extraction.services.interpretation.config import (
     InterpretationConfig,

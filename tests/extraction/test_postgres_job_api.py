@@ -8,8 +8,8 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from reelio.config import Environment
-from reelio.extraction.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
-from reelio.extraction.job_store import PostgresExtractionJobStore
+from reelio.extraction.jobs.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
+from reelio.extraction.jobs.postgres import PostgresExtractionJobStore
 from reelio.main import create_app
 
 _OWNER_SECRET = "postgres-job-api-test-owner-secret"

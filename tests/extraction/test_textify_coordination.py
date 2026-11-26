@@ -11,8 +11,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from reelio.extraction import coordination as coordination_module
-from reelio.extraction.coordination import (
+import reelio.extraction.services.textify.coordination as coordination_module
+from reelio.extraction.services.textify.coordination import (
     CoordinationConfig,
     CoordinationError,
     PostgresTextifyCoordinationRepository,

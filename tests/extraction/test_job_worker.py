@@ -13,14 +13,15 @@ from reelio.extraction.exceptions import (
     InvalidSourceError,
     PipelineTimeoutError,
 )
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.state import (
     FailedExtractionJob,
     QueuedSourceJob,
     QueuedTranscriptJob,
     RunningSourceJob,
     SucceededExtractionJob,
 )
+from reelio.extraction.jobs.worker import ExtractionJobWorker
 from reelio.extraction.market import SpotifyMarket
 from reelio.extraction.provider_observability import provider_job_log_fields
 from reelio.extraction.types import (
@@ -35,7 +36,6 @@ from reelio.extraction.types import (
     TranscriptMethod,
     TranscriptPipelineResult,
 )
-from reelio.extraction.worker import ExtractionJobWorker
 
 _SUBMITTED_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 

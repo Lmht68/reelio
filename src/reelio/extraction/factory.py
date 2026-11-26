@@ -4,16 +4,15 @@ from contextlib import AsyncExitStack
 
 from reelio.cache import AsyncCache, CacheConfig, create_cache
 from reelio.config import app_settings
-from reelio.extraction.coordination import CoordinationConfig
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.service import ExtractionPipeline, ExtractionPipelineProtocol
+from reelio.extraction.pipeline import ExtractionPipeline, ExtractionPipelineProtocol
 from reelio.extraction.services.catalog.config import SpotifyConfig
 from reelio.extraction.services.catalog.spotify import SpotifyCatalog, create_spotify_catalog
+from reelio.extraction.services.enrichment.aggregator import ExtractionResultAggregator
 from reelio.extraction.services.enrichment.config import OpenLibraryConfig, TMDBConfig
 from reelio.extraction.services.enrichment.open_library import (
     create_open_library_book_resolver,
 )
-from reelio.extraction.services.enrichment.service import ExtractionResultAggregator
 from reelio.extraction.services.enrichment.spotify import SpotifyMusicResolver
 from reelio.extraction.services.enrichment.tmdb import create_tmdb_screen_work_resolver
 from reelio.extraction.services.interpretation.config import (
@@ -26,8 +25,9 @@ from reelio.extraction.services.interpretation.factory import (
 from reelio.extraction.services.interpretation.service import (
     MentionInterpretationService,
 )
-from reelio.extraction.services.textify import (
-    TextifyConfig,
+from reelio.extraction.services.textify.config import TextifyConfig
+from reelio.extraction.services.textify.coordination import CoordinationConfig
+from reelio.extraction.services.textify.provider import (
     create_textify_source_transcript_provider,
 )
 from reelio.extraction.types import PipelineResult, TranscriptPipelineResult

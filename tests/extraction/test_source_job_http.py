@@ -8,8 +8,8 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from reelio.extraction.market import SpotifyMarket
+from reelio.extraction.pipeline import ExtractionPipeline, ExtractionPipelineProtocol
 from reelio.extraction.schemas import ExtractResponse
-from reelio.extraction.service import ExtractionPipeline, ExtractionPipelineProtocol
 from reelio.extraction.services.interpretation.config import (
     InterpretationConfig,
     LLMProvider,

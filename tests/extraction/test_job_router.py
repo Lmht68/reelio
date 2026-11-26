@@ -9,13 +9,13 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 from reelio.config import Environment
-from reelio.extraction.anonymous_owner import (
+from reelio.extraction.jobs.anonymous_owner import (
     AnonymousOwnerConfig,
     AnonymousOwnerManager,
 )
-from reelio.extraction.job_router import internal_router, router
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.router import internal_router, router
+from reelio.extraction.jobs.state import (
     AdmittedExtractionJob,
     ExtractionJobStoreUnavailableError,
 )

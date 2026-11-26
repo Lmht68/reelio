@@ -8,9 +8,9 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.service import ExtractionPipelineProtocol
-from reelio.extraction.worker import ExtractionJobWorker
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.worker import ExtractionJobWorker
+from reelio.extraction.pipeline import ExtractionPipelineProtocol
 from reelio.main import create_app
 
 _MAX_RETRY_DELAY_SECONDS = 30

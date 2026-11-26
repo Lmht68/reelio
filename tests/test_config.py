@@ -10,9 +10,8 @@ from pydantic_settings import BaseSettings
 from reelio.cache import CacheConfig
 from reelio.config import AppConfig, Environment
 from reelio.database import DatabaseConfig
-from reelio.extraction.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
-from reelio.extraction.coordination import CoordinationConfig
-from reelio.extraction.job_config import ExtractionJobConfig
+from reelio.extraction.jobs.anonymous_owner import AnonymousOwnerConfig, AnonymousOwnerManager
+from reelio.extraction.jobs.config import ExtractionJobConfig
 from reelio.extraction.services.enrichment.config import OpenLibraryConfig, TMDBConfig
 from reelio.extraction.services.interpretation.config import (
     DeepSeekConfig,
@@ -21,7 +20,8 @@ from reelio.extraction.services.interpretation.config import (
     LLMProviderSelectionConfig,
     OpenAIConfig,
 )
-from reelio.extraction.services.textify import TextifyConfig
+from reelio.extraction.services.textify.config import TextifyConfig
+from reelio.extraction.services.textify.coordination import CoordinationConfig
 from reelio.main import create_app
 
 

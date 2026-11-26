@@ -11,7 +11,7 @@ from reelio.extraction.exceptions import (
     TranscriptionError,
 )
 from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.service import ExtractionPipeline
+from reelio.extraction.pipeline import ExtractionPipeline
 from reelio.extraction.types import (
     BookMentions,
     BookResults,

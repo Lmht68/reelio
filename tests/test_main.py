@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 import reelio.main as main_module
 from reelio.config import Environment, app_settings
-from reelio.extraction.job_store import InMemoryExtractionJobStore
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
 from reelio.main import create_app
 
 

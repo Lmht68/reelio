@@ -10,8 +10,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from reelio.extraction.job_store import PostgresExtractionJobStore
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.postgres import PostgresExtractionJobStore
+from reelio.extraction.jobs.state import (
     EXTRACTION_RESPONSE_VERSION,
     TRANSCRIPT_EXTRACTION_RESPONSE_VERSION,
     AdmittedExtractionJob,

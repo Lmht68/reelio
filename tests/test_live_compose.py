@@ -19,8 +19,8 @@ import httpx
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from reelio.extraction.anonymous_owner import ANONYMOUS_OWNER_COOKIE_NAME
-from reelio.extraction.job_schemas import (
+from reelio.extraction.jobs.anonymous_owner import ANONYMOUS_OWNER_COOKIE_NAME
+from reelio.extraction.jobs.schemas import (
     AcceptedExtractionJob,
     ExtractionJobStatusResponse,
     FailedExtractionJob,

@@ -37,22 +37,20 @@ from reelio.cache.interface import JsonObject, RetainedCacheValue
 from reelio.cache.purge import PurgeNamespaceCategory, PurgeProvider, RedisProviderPurger
 from reelio.cache.redis import _RedisClient
 from reelio.config import Environment, app_settings
-from reelio.extraction.coordination import (
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.state import RunningSourceJob, SucceededExtractionJob
+from reelio.extraction.jobs.worker import ExtractionJobWorker
+from reelio.extraction.market import SpotifyMarket
+from reelio.extraction.pipeline import ExtractionPipeline
+from reelio.extraction.services.textify.config import TextifyConfig
+from reelio.extraction.services.textify.coordination import (
     CoordinationConfig,
     CoordinationError,
     TextifyCoordination,
     TextifyCoordinationRepository,
     create_postgres_textify_coordination,
 )
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.jobs import RunningSourceJob, SucceededExtractionJob
-from reelio.extraction.market import SpotifyMarket
-from reelio.extraction.service import ExtractionPipeline
-from reelio.extraction.services.textify import (
-    TextifyConfig,
-    TextifySourceTranscriptProvider,
-)
-from reelio.extraction.worker import ExtractionJobWorker
+from reelio.extraction.services.textify.provider import TextifySourceTranscriptProvider
 from tests.extraction.fakes import FakeInterpretationService, FakeResultAggregator
 from tests.extraction.job_harness import ExtractionJobHarness
 
@@ -758,7 +756,7 @@ async def _request_public_extraction(
 ) -> httpx.Response:
     """Exercise one public Extraction request with a separately owned worker."""
     harness = ExtractionJobHarness(pipeline)
-    adapter_logger = logging.getLogger("reelio.extraction.services.textify")
+    adapter_logger = logging.getLogger("reelio.extraction.services.textify.provider")
     if adapter_log_handler is not None:
         adapter_logger.addHandler(adapter_log_handler)
     try:
@@ -2434,7 +2432,9 @@ async def test_public_extraction_excludes_private_textify_data_from_errors_and_l
         "message": "Transcript is unavailable for this video.",
     }
     adapter_records = [
-        record for record in caplog.records if record.name == "reelio.extraction.services.textify"
+        record
+        for record in caplog.records
+        if record.name == "reelio.extraction.services.textify.provider"
     ]
     assert adapter_records
     for private_value in (

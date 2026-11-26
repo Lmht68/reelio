@@ -14,20 +14,20 @@ from reelio.extraction.exceptions import (
     INTERNAL_ERROR_MESSAGE,
     ExtractionError,
 )
-from reelio.extraction.jobs import (
+from reelio.extraction.jobs.state import (
     ExtractionJobStateError,
-    ExtractionJobStore,
     RunningExtractionJob,
     RunningSourceJob,
     RunningTranscriptJob,
 )
+from reelio.extraction.jobs.store import ExtractionJobStore
+from reelio.extraction.pipeline import ExtractionPipelineProtocol
 from reelio.extraction.provider_observability import extraction_job_provider_context
 from reelio.extraction.response_mapper import (
     map_extraction_response,
     map_transcript_extraction_response,
 )
 from reelio.extraction.schemas import ExtractResponse, TranscriptExtractResponse
-from reelio.extraction.service import ExtractionPipelineProtocol
 
 logger = logging.getLogger(__name__)
 

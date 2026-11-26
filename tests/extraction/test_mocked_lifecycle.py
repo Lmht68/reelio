@@ -13,17 +13,17 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 from reelio.config import Environment
-from reelio.extraction.anonymous_owner import (
+from reelio.extraction.exceptions import InvalidSourceError, PipelineTimeoutError
+from reelio.extraction.jobs.anonymous_owner import (
     ANONYMOUS_OWNER_COOKIE_NAME,
     AnonymousOwnerConfig,
     AnonymousOwnerManager,
     ResolvedAnonymousOwner,
 )
-from reelio.extraction.exceptions import InvalidSourceError, PipelineTimeoutError
-from reelio.extraction.job_store import InMemoryExtractionJobStore
-from reelio.extraction.service import ExtractionPipeline
+from reelio.extraction.jobs.memory import InMemoryExtractionJobStore
+from reelio.extraction.jobs.worker import ExtractionJobWorker
+from reelio.extraction.pipeline import ExtractionPipeline
 from reelio.extraction.types import Platform, Source, Transcript, TranscriptMethod
-from reelio.extraction.worker import ExtractionJobWorker
 from reelio.main import create_app
 from tests.extraction.fakes import FakeInterpretationService, FakeResultAggregator
 
@@ -564,7 +564,7 @@ async def test_unexpected_worker_failure_logs_only_fixed_safe_event() -> None:
     assert isinstance(reelio_handler, logging.StreamHandler)
     previous_stream = reelio_handler.setStream(rendered_records)
     record_handler = _RecordCaptureHandler()
-    worker_logger = logging.getLogger("reelio.extraction.worker")
+    worker_logger = logging.getLogger("reelio.extraction.jobs.worker")
     worker_logger.addHandler(record_handler)
 
     try:
